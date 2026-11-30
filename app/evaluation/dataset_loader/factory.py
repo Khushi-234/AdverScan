@@ -2,7 +2,7 @@
 Factory function to construct domain-specific dataset loaders for evaluation.
 """
 
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 from app.evaluation.dataset_loader.base_dataset_loader import BaseDatasetLoader
 from app.evaluation.dataset_loader.vision_loader import HFVisionDatasetLoader

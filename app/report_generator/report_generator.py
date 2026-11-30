@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 import math
 import random
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import uuid
 
 from .report_data import ReportData
