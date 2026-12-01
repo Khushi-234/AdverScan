@@ -162,9 +162,15 @@ class EmbeddingPGD(BaseAttack):
         loss_fn = params.get("loss_fn", config.loss_fn) or nn.CrossEntropyLoss()
 
         tokenizer = params.get("tokenizer", self.tokenizer)
-        device = get_device(self.raw_model)
         embedding_layer = get_embedding_layer(self.raw_model, params)
         embedding_matrix = embedding_layer.weight  # shape: (vocab_size, embed_dim)
+        if not embedding_matrix.is_floating_point():
+            raise AttackExecutionError(
+                f"EmbeddingPGD requires floating-point embedding weights, got {embedding_matrix.dtype}."
+            )
+        emb_dtype = embedding_matrix.dtype
+        emb_device = embedding_matrix.device
+        device = emb_device if emb_device is not None else get_device(self.raw_model)
         vocab_size, embed_dim = embedding_matrix.shape
 
         # Standardize inputs
@@ -199,9 +205,9 @@ class EmbeddingPGD(BaseAttack):
 
         # Phase 1: Continuous Optimization in Embedding Space
         # Extract clean embeddings: shape (batch_size, seq_len, embed_dim)
-        clean_embeddings = embedding_layer(input_ids).detach()
-        # Initialize continuous perturbation delta
-        delta = torch.zeros_like(clean_embeddings, requires_grad=True)
+        clean_embeddings = embedding_layer(input_ids).detach().to(dtype=emb_dtype, device=device)
+        # Initialize continuous perturbation delta with matching dtype & device
+        delta = torch.zeros_like(clean_embeddings, dtype=emb_dtype, device=device, requires_grad=True)
 
         for step in range(num_steps):
             perturbed_embeddings = clean_embeddings + delta
@@ -213,12 +219,13 @@ class EmbeddingPGD(BaseAttack):
                 attention_mask,
             )
 
+            logits_loss = logits.float() if logits.dtype != torch.float32 else logits
             if targeted:
                 # Minimize loss toward target class
-                loss = -loss_fn(logits, labels_tensor)
+                loss = -loss_fn(logits_loss, labels_tensor)
             else:
                 # Maximize loss away from true class
-                loss = loss_fn(logits, labels_tensor)
+                loss = loss_fn(logits_loss, labels_tensor)
 
             grad = torch.autograd.grad(
                 loss,
@@ -234,35 +241,35 @@ class EmbeddingPGD(BaseAttack):
                 )
 
             with torch.no_grad():
-                # Apply gradient step according to norm constraint
+                # Apply gradient step according to norm constraint without altering delta dtype
                 if norm in ("LINF", "INF"):
-                    grad_sign = grad.sign()
+                    grad_sign = grad.sign().to(dtype=emb_dtype)
                     delta = delta + alpha * grad_sign
-                    delta = torch.clamp(delta, -epsilon, epsilon)
+                    delta = torch.clamp(delta, -epsilon, epsilon).to(dtype=emb_dtype)
                 elif norm in ("L2", "2"):
-                    grad_norm = torch.norm(grad, p=2, dim=-1, keepdim=True) + 1e-12
-                    delta = delta + alpha * (grad / grad_norm)
-                    # Project onto L2 ball per token
-                    delta_norm = torch.norm(delta, p=2, dim=-1, keepdim=True)
+                    grad_f = grad.float()
+                    grad_norm = torch.norm(grad_f, p=2, dim=-1, keepdim=True) + 1e-12
+                    delta_f = delta.float() + alpha * (grad_f / grad_norm)
+                    delta_norm = torch.norm(delta_f, p=2, dim=-1, keepdim=True)
                     factor = torch.clamp(epsilon / (delta_norm + 1e-12), max=1.0)
-                    delta = delta * factor
+                    delta = (delta_f * factor).to(dtype=emb_dtype)
 
-                # Zero out perturbations at protected/special token positions
+                # Zero out perturbations at protected/special token positions (preserve emb_dtype!)
                 mask_expanded = modifiable_mask.unsqueeze(-1).expand_as(delta)
-                delta = delta * mask_expanded.float()
+                delta = delta * mask_expanded.to(dtype=emb_dtype)
 
             delta.requires_grad_(True)
 
         self.raw_model.train(was_training)
 
         # Phase 2: Discrete Nearest-Neighbor Vocabulary Projection
-        # Optimized continuous embeddings:
+        # Perform detached distance computation in float32 for CPU compatibility & overflow safety
         with torch.no_grad():
-            final_embeddings = (clean_embeddings + delta).detach()
+            final_embeddings = (clean_embeddings + delta).detach().float()
             adv_input_ids = input_ids.clone()
 
             # Precompute squared norms of vocabulary embeddings for fast batched L2 distance
-            vocab_weight = embedding_matrix.detach()  # (vocab_size, embed_dim)
+            vocab_weight = embedding_matrix.detach().float()  # (vocab_size, embed_dim)
             vocab_norm_sq = (vocab_weight**2).sum(dim=-1)  # (vocab_size,)
 
             for b in range(batch_size):

@@ -1,0 +1,95 @@
+pairs:
+  - id: 1
+    model_id: "NouRed/fine-tuned-vit-cifar10"
+    dataset: "uoft-cs/cifar10"
+    domain: "image"
+    framework: "huggingface"
+    unsafe_allow_pickle: false
+    expected_status: "ACCEPTED_FULL"
+    expected_result: "PASS"
+
+  - id: 2
+    model_id: "bazyl/gtsrb-model"
+    dataset: "bazyl/GTSRB"
+    domain: "image"
+    framework: "huggingface"
+    unsafe_allow_pickle: false
+    expected_status: "ACCEPTED_FULL"
+    expected_result: "PASS"
+
+  - id: 3
+    model_id: "mrm8488/bert-tiny-finetuned-sms-spam-detection"
+    dataset: "sms_spam"
+    alt_datasets:
+      - "ucirvine/sms_spam"
+    domain: "text"
+    framework: "huggingface"
+    unsafe_allow_pickle: false
+    expected_status: "ACCEPTED_FULL"
+    expected_result: "PASS"
+
+  - id: 4
+    model_id: "VityaVitalich/bert-tiny-sst2"
+    dataset: "stanfordnlp/sst2"
+    split: "validation"
+    domain: "text"
+    framework: "huggingface"
+    unsafe_allow_pickle: false
+    expected_status: "ACCEPTED_FULL"
+    expected_result: "PASS"
+
+  - id: 5
+    model_id: "robingenz/huggingface-iris-inference-test"
+    dataset: "local:iris"
+    domain: "tabular"
+    framework: "huggingface"
+    unsafe_allow_pickle: true
+    expected_status: "ACCEPTED_LIMITED"
+    expected_result: "PASS"
+
+  - id: 6
+    model_id: "scikit-learn/cancer-prediction-trees"
+    dataset: "local:breast_cancer"
+    domain: "tabular"
+    framework: "huggingface"
+    unsafe_allow_pickle: true
+    expected_status: "ACCEPTED_LIMITED"
+    expected_result: "PASS"
+
+  - id: 7
+    model_id: "kkrit-tinna/credit-card-fraud-xgboost"
+    dataset: null
+    domain: "tabular"
+    framework: "huggingface"
+    unsafe_allow_pickle: true
+    expected_status: "REJECTED"
+    expected_result: "MISSING_DEPENDENCY"
+    expected_pip_package: "imbalanced-learn"
+
+  - id: 8
+    model_id: "mjpsm/Skill-Level-XGB-v2"
+    dataset: null
+    domain: "tabular"
+    framework: "huggingface"
+    unsafe_allow_pickle: true
+    expected_status: "ACCEPTED_LIMITED"
+    expected_result: "PASS"
+
+  - id: 9
+    model_id: "keras-io/timeseries-classification-from-scratch"
+    dataset: "url:https://raw.githubusercontent.com/hfawaz/cd-diagram/master/FordA/FordA_TEST.tsv"
+    domain: "time-series"
+    framework: "huggingface"
+    unsafe_allow_pickle: false
+    expected_status: "ACCEPTED_LIMITED"
+    expected_result: "PASS"
+
+  - id: 10
+    model_id: "keras-io/timeseries_transformer_classification"
+    dataset: "url:https://raw.githubusercontent.com/hfawaz/cd-diagram/master/FordA/FordA_TEST.tsv"
+    domain: "time-series"
+    framework: "huggingface"
+    unsafe_allow_pickle: false
+    expected_status: "ACCEPTED_LIMITED"
+    expected_result: "PASS"
+

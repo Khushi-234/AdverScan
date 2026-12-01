@@ -80,35 +80,46 @@ def execute_attack(
             try:
                 raw_model = attack_instance._get_raw_model()
                 with torch.no_grad():
-                    device = next(raw_model.parameters()).device if list(raw_model.parameters()) else torch.device("cpu")
-                    if isinstance(inputs, dict):
-                        batch_in = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
-                        out_orig = raw_model(**batch_in)
+                    if hasattr(raw_model, "parameters"):
+                        device = next(raw_model.parameters()).device if list(raw_model.parameters()) else torch.device("cpu")
+                        if isinstance(inputs, dict):
+                            batch_in = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
+                            out_orig = raw_model(**batch_in)
+                        else:
+                            out_orig = raw_model(inputs.to(device))
+                        if isinstance(adv_inputs, dict):
+                            batch_adv = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in adv_inputs.items()}
+                            out_adv = raw_model(**batch_adv)
+                        else:
+                            out_adv = raw_model(adv_inputs.to(device))
+                    elif hasattr(attack_instance.model, "predict"):
+                        out_orig = attack_instance.model.predict(inputs)
+                        out_adv = attack_instance.model.predict(adv_inputs)
                     else:
-                        out_orig = raw_model(inputs.to(device))
-                    if isinstance(inputs, dict):
-                        batch_in = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
-                        out_orig = raw_model(**batch_in)
-                    else:
-                        out_orig = raw_model(inputs.to(device))
+                        out_orig = raw_model(inputs)
+                        out_adv = raw_model(adv_inputs)
+
                     logits_orig = attack_instance._extract_logits(out_orig)
                     orig_preds = logits_orig.argmax(dim=-1).cpu()
-
-                    if isinstance(adv_inputs, dict):
-                        batch_adv = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in adv_inputs.items()}
-                        out_adv = raw_model(**batch_adv)
-                    else:
-                        out_adv = raw_model(adv_inputs.to(device))
-                    if isinstance(adv_inputs, dict):
-                        batch_adv = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in adv_inputs.items()}
-                        out_adv = raw_model(**batch_adv)
-                    else:
-                        out_adv = raw_model(adv_inputs.to(device))
                     logits_adv = attack_instance._extract_logits(out_adv)
                     adv_preds = logits_adv.argmax(dim=-1).cpu()
 
                     if labels is not None:
                         labels_cpu = labels.cpu() if isinstance(labels, torch.Tensor) else torch.as_tensor(labels)
+                        num_out_cls = int(logits_orig.shape[-1]) if logits_orig.ndim >= 2 else 1
+                        m_classes = getattr(attack_instance.model, "classes_", None)
+                        if m_classes is None:
+                            m_classes = getattr(raw_model, "classes_", None)
+                        if m_classes is not None and len(m_classes) == num_out_cls:
+                            try:
+                                cls_list = [int(c) for c in m_classes]
+                                if cls_list != list(range(num_out_cls)):
+                                    cls_to_idx = {c: idx for idx, c in enumerate(cls_list)}
+                                    lbl_vals = [int(v) for v in labels_cpu.tolist()]
+                                    if all(v in cls_to_idx for v in lbl_vals):
+                                        labels_cpu = torch.tensor([cls_to_idx[v] for v in lbl_vals], dtype=torch.long)
+                            except (TypeError, ValueError):
+                                pass
                         is_targeted = bool(config.params.get("targeted", False)) if config and config.params else False
                         target_label = None
                         if config and config.params:

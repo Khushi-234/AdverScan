@@ -45,17 +45,21 @@ class TabularBlackBoxAttack(BaseAttack):
     )
 
     def __init__(self, model: Any, config: Optional[AttackConfig] = None, **kwargs: Any):
-        super().__init__(model=model, config=config, **kwargs)
-        self.norm = str(getattr(self.config, "norm", "Linf") or "Linf")
-        self.epsilon = float(getattr(self.config, "epsilon", 0.3) or 0.3)
+        super().__init__(model=model)
+        self.config = config
+        params = (getattr(config, "params", None) or {}) if config is not None else {}
+        self.norm = str(getattr(config, "norm", None) or params.get("norm") or "Linf")
+        self.epsilon = float(getattr(config, "epsilon", None) or params.get("epsilon") or 0.3)
         self.max_iter = int(
-            (getattr(self.config, "params", None) or {}).get("max_iter")
-            or (getattr(self.config, "params", None) or {}).get("num_steps")
+            params.get("max_iter")
+            or params.get("num_steps")
             or kwargs.get("max_iter", 40)
         )
-        self.targeted = bool(getattr(self.config, "targeted", False))
+        self.targeted = bool(getattr(config, "targeted", False) or params.get("targeted", False))
+        self.query_count: int = 0
 
     def _query_scores(self, x: torch.Tensor) -> torch.Tensor:
+        self.query_count += int(x.shape[0])
         out = self.model.predict(x)
         if not isinstance(out, torch.Tensor):
             out = torch.as_tensor(out, dtype=torch.float32)
@@ -67,70 +71,115 @@ class TabularBlackBoxAttack(BaseAttack):
         self,
         inputs: torch.Tensor,
         labels: Optional[torch.Tensor] = None,
+        config: Optional[AttackConfig] = None,
         targeted: Optional[bool] = None,
         target_labels: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> torch.Tensor:
+        self.query_count = 0
+        eff_cfg = config if config is not None else self.config
+        params = (getattr(eff_cfg, "params", None) or {}) if eff_cfg is not None else {}
+
+        epsilon = float(params.get("epsilon", getattr(eff_cfg, "epsilon", self.epsilon) if eff_cfg is not None else self.epsilon))
+        norm = str(params.get("norm", getattr(eff_cfg, "norm", self.norm) if eff_cfg is not None else self.norm) or self.norm)
+        max_iter = int(params.get("max_iter", params.get("num_steps", params.get("steps", self.max_iter))))
+        is_targeted = bool(params.get("targeted", getattr(eff_cfg, "targeted", self.targeted) if eff_cfg is not None else self.targeted)) if targeted is None else bool(targeted)
+        clip_min = params.get("clip_min")
+        clip_max = params.get("clip_max")
+        if clip_min is None and clip_max is None and eff_cfg is not None:
+            cfg_cmin = getattr(eff_cfg, "clip_min", None)
+            cfg_cmax = getattr(eff_cfg, "clip_max", None)
+            # Only apply AttackConfig's [0, 1] image default if inputs actually lie within [cfg_cmin, cfg_cmax]
+            if isinstance(inputs, torch.Tensor) and cfg_cmin is not None and cfg_cmax is not None:
+                if float(inputs.min()) >= float(cfg_cmin) and float(inputs.max()) <= float(cfg_cmax):
+                    clip_min, clip_max = cfg_cmin, cfg_cmax
+
         if not isinstance(inputs, torch.Tensor):
             inputs = torch.as_tensor(inputs, dtype=torch.float32)
-        validate_tabular_inputs(inputs, labels)
+        if inputs.dim() == 1:
+            inputs = inputs.unsqueeze(0)
 
-        is_targeted = self.targeted if targeted is None else bool(targeted)
-        eff_labels = target_labels if (is_targeted and target_labels is not None) else labels
-        if eff_labels is None:
+        t_labels = target_labels if target_labels is not None else params.get("target_labels", params.get("target_label"))
+        raw_labels = t_labels if (is_targeted and t_labels is not None) else labels
+        if raw_labels is None:
             with torch.no_grad():
-                eff_labels = self._query_scores(inputs).argmax(dim=-1)
-        elif not isinstance(eff_labels, torch.Tensor):
-            eff_labels = torch.as_tensor(eff_labels, dtype=torch.long)
+                raw_labels = self._query_scores(inputs).argmax(dim=-1)
 
-        # Parse tabular immutability / bounds if metadata is attached
-        meta_info = parse_tabular_metadata(self.model, inputs.shape[-1])
-        mutable_mask = meta_info.get("mutable_mask")
-        if mutable_mask is None:
-            mutable_mask = torch.ones(inputs.shape[-1], dtype=torch.bool)
-        else:
-            mutable_mask = mutable_mask.bool()
-        mask_f = mutable_mask.float().unsqueeze(0)
-
-        x_orig = inputs.detach().clone().float()
+        x_orig, eff_labels = validate_tabular_inputs(inputs, raw_labels, attack_name="TabularBlackBoxAttack")
+        x_orig = x_orig.detach().clone().float()
         x_adv = x_orig.clone()
         batch_size, n_features = x_orig.shape
 
-        if self.epsilon <= 0 or not mutable_mask.any():
+        # Parse tabular immutability / bounds
+        meta_info = parse_tabular_metadata(self.model, config_params=params, num_features=n_features)
+        mutable_mask = meta_info.get_mutable_mask(x_orig.device).bool()
+        mask_f = mutable_mask.float().unsqueeze(0)
+        min_b, max_b = meta_info.get_bounds_tensors(
+            x_orig.device, global_clip_min=clip_min, global_clip_max=clip_max
+        )
+
+        if epsilon <= 0 or not mutable_mask.any():
             return x_adv
 
         with torch.no_grad():
             init_scores = self._query_scores(x_orig)
+            num_cls = int(init_scores.shape[1]) if init_scores.ndim >= 2 else 1
+            raw_m = getattr(self.model, "get_model", lambda: self.model)()
+            model_classes = getattr(self.model, "classes_", None)
+            if model_classes is None:
+                model_classes = getattr(raw_m, "classes_", None)
+            if model_classes is not None and len(model_classes) == num_cls:
+                try:
+                    cls_list = [int(c) for c in model_classes]
+                    if cls_list != list(range(num_cls)):
+                        cls_to_idx = {c: idx for idx, c in enumerate(cls_list)}
+                        lbl_list = [int(v) for v in eff_labels.tolist()]
+                        if all(v in cls_to_idx for v in lbl_list):
+                            eff_labels = torch.tensor(
+                                [cls_to_idx[v] for v in lbl_list],
+                                dtype=torch.long,
+                                device=eff_labels.device,
+                            )
+                except (TypeError, ValueError):
+                    pass
+
+            if eff_labels.numel() > 0 and (int(eff_labels.min()) < 0 or int(eff_labels.max()) >= num_cls):
+                raise AttackExecutionError(
+                    f"TabularBlackBoxAttack: label values {eff_labels.tolist()} are out of bounds "
+                    f"for model output with {num_cls} classes (classes_={list(model_classes) if model_classes is not None else None})."
+                )
+
             best_scores = init_scores.gather(1, eff_labels.view(-1, 1)).squeeze(1)
             # For untargeted: minimize score of true label; for targeted: maximize score of target label
             best_obj = best_scores.clone() if is_targeted else -best_scores.clone()
 
-            rng = torch.Generator()
+            rng = torch.Generator(device=x_orig.device)
             rng.manual_seed(42)
 
-            for step in range(max(1, self.max_iter)):
+            for step in range(max(1, max_iter)):
                 # Mix dense random directions with sparse coordinate probes
                 if step % 2 == 0:
                     delta = torch.empty_like(x_orig).uniform_(-1.0, 1.0, generator=rng)
                 else:
                     delta = torch.zeros_like(x_orig)
-                    feat_idx = torch.randint(0, n_features, (batch_size,), generator=rng)
-                    signs = torch.where(torch.rand(batch_size, generator=rng) > 0.5, 1.0, -1.0)
-                    delta[torch.arange(batch_size), feat_idx] = signs
+                    feat_idx = torch.randint(0, n_features, (batch_size,), generator=rng, device=x_orig.device)
+                    signs = torch.where(torch.rand(batch_size, generator=rng, device=x_orig.device) > 0.5, 1.0, -1.0)
+                    delta[torch.arange(batch_size, device=x_orig.device), feat_idx] = signs
 
                 delta = delta * mask_f
-                if self.norm.lower() == "l2":
+                if norm.lower() == "l2":
                     norms = delta.view(batch_size, -1).norm(p=2, dim=1, keepdim=True).clamp(min=1e-8)
-                    step_scale = self.epsilon * (0.25 + 0.75 * ((step + 1) / max(1, self.max_iter)))
+                    step_scale = epsilon * (0.25 + 0.75 * ((step + 1) / max(1, max_iter)))
                     cand = x_orig + delta / norms * step_scale
                 else:
-                    cand = x_orig + delta.clamp(-1.0, 1.0) * self.epsilon
+                    cand = x_orig + delta.clamp(-1.0, 1.0) * epsilon
 
-                # Enforce min/max bounds if available
-                min_b = meta_info.get("min_bounds")
-                max_b = meta_info.get("max_bounds")
-                if min_b is not None and max_b is not None:
-                    cand = torch.max(torch.min(cand, max_b.unsqueeze(0)), min_b.unsqueeze(0))
+                # Enforce min/max bounds and epsilon-ball invariant
+                cand = torch.max(torch.min(cand, max_b.unsqueeze(0)), min_b.unsqueeze(0))
+                if norm.lower() != "l2":
+                    cand = torch.max(torch.min(cand, x_orig + epsilon), x_orig - epsilon)
+                # Re-enforce immutable columns strictly
+                cand = torch.where(mutable_mask.unsqueeze(0), cand, x_orig)
 
                 cand_scores = self._query_scores(cand)
                 target_conf = cand_scores.gather(1, eff_labels.view(-1, 1)).squeeze(1)

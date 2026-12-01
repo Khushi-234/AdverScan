@@ -59,6 +59,7 @@ from frontend.services.defense_service import (
     get_available_defenses_for_domain,
 )
 from frontend.services.ingestion_service import (
+    attach_dataset_to_assessment,
     get_available_presets,
     get_dataset_population_info,
     get_dataset_total_samples,
@@ -338,6 +339,7 @@ elif stage == "ingestion":
             st.session_state["_ingestion_error"] = None
             st.session_state["_requires_pickle_consent_for"] = None
             st.session_state["_requires_remote_code_consent_for"] = None
+            st.session_state["_consent_by_model"] = {}
 
         st.caption(
             f"**Preset Description**: {selected_preset_info.get('description', '')} • **Domain**: {DATA_DOMAIN_LABELS.get(default_domain, default_domain.capitalize())}"
@@ -359,6 +361,7 @@ elif stage == "ingestion":
             st.session_state["_ingestion_error"] = None
             st.session_state["_requires_pickle_consent_for"] = None
             st.session_state["_requires_remote_code_consent_for"] = None
+            st.session_state["_consent_by_model"] = {}
 
         detected_dom = detect_model_domain(clean_hf_id) if clean_hf_id else "unknown"
         dom_idx = DATA_DOMAIN_OPTIONS.index(detected_dom) if detected_dom in DATA_DOMAIN_OPTIONS else 0
@@ -404,6 +407,7 @@ elif stage == "ingestion":
             st.session_state["_ingestion_error"] = None
             st.session_state["_requires_pickle_consent_for"] = None
             st.session_state["_requires_remote_code_consent_for"] = None
+            st.session_state["_consent_by_model"] = {}
 
         detected_dom = detect_model_domain(clean_local_id) if clean_local_id else "unknown"
         dom_idx = DATA_DOMAIN_OPTIONS.index(detected_dom) if detected_dom in DATA_DOMAIN_OPTIONS else 2
@@ -691,6 +695,12 @@ elif stage == "ingestion":
                     st.stop()
 
                 res_data["request_id"] = req_id
+                consent_map = dict(st.session_state.get("_consent_by_model") or {})
+                consent_map[model_identifier.strip()] = {
+                    "unsafe_allow_pickle": bool(unsafe_allow_pickle_consent),
+                    "trust_remote_code": bool(remote_code_consent),
+                }
+                st.session_state["_consent_by_model"] = consent_map
                 set_active_assessment(res_data)
                 st.session_state["_ingestion_status"] = "success"
                 st.session_state["_ingestion_error"] = None
@@ -897,6 +907,8 @@ elif stage == "ingestion":
             f"**Gradients:** `{caps.get('supports_gradients', False)}` | "
             f"**Predict Proba:** `{caps.get('supports_predict_proba', False)}`"
         )
+        for _w in (active_data.get("warnings") or []):
+            st.warning(f"⚠️ {_w}")
         col_c1, col_c2, col_c3 = st.columns(3)
 
         with col_c1:
@@ -1022,34 +1034,94 @@ elif stage == "attack_config":
         or active_data.get("is_synthetic_dataset")
         or active_data.get("test_inputs") is None
     )
-    if missing_real_dataset:
-        st.info("Add an evaluation dataset to run attacks.")
+    def _save_uploaded_eval_file(uploaded_obj: Any) -> str:
+        import tempfile
+        up_sig = (getattr(uploaded_obj, "name", "dataset.csv"), getattr(uploaded_obj, "size", 0))
+        cached_map = st.session_state.setdefault("_attack_page_uploaded_paths", {})
+        cached_p = cached_map.get(up_sig)
+        if cached_p and Path(cached_p).is_file():
+            return cached_p
+        suffix = Path(up_sig[0]).suffix.lower() or ".csv"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix="adverscan_upload_") as tmp:
+            tmp.write(uploaded_obj.getvalue())
+            cached_map[up_sig] = tmp.name
+        return cached_map[up_sig]
+
+    def _render_eval_dataset_controls() -> None:
         col_ds_inline, col_ds_btn = st.columns([3, 1])
         with col_ds_inline:
             inline_ds_id = st.text_input(
-                "Evaluation Dataset Identifier or Path",
+                "Evaluation Dataset Identifier, URL, or Path",
                 value="",
-                placeholder="e.g. bazyl/GTSRB or data/test.csv",
+                placeholder="e.g. base/gtsrb, https://.../test.csv, or data/test.csv",
                 key="attack_page_dataset_input",
             )
         with col_ds_btn:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            if st.button("Load Dataset", key="attack_page_load_ds_btn", use_container_width=True):
-                if inline_ds_id.strip():
-                    try:
-                        updated_data = load_model_and_dataset(
-                            model_identifier=active_data.get("model_identifier"),
-                            dataset_name=inline_ds_id.strip(),
-                            data_domain=active_data.get("domain"),
-                            framework=(active_data.get("metadata").framework if active_data.get("metadata") else None),
-                            device=active_data.get("device", "cpu"),
-                            sample_size=active_data.get("sample_size", 5) or 5,
-                            allow_synthetic_fallback=False,
-                        )
-                        set_active_assessment(updated_data)
-                        st.rerun()
-                    except Exception as ds_err:
-                        st.error(f"Could not load dataset: {ds_err}")
+            load_clicked = st.button("Load Dataset", key="attack_page_load_ds_btn", use_container_width=True)
+
+        uploaded_ds = st.file_uploader(
+            "Or upload a local dataset file",
+            type=["csv", "tsv", "json", "jsonl", "txt", "parquet", "npy", "npz", "pt", "pth"],
+            key="attack_page_dataset_uploader",
+        )
+
+        # Auto-load newly uploaded file once per (name, size) signature
+        if uploaded_ds is not None:
+            up_sig = (getattr(uploaded_ds, "name", "dataset.csv"), getattr(uploaded_ds, "size", 0))
+            if st.session_state.get("_attack_page_last_uploaded_sig") != up_sig:
+                try:
+                    local_up_path = _save_uploaded_eval_file(uploaded_ds)
+                    updated_data = attach_dataset_to_assessment(
+                        active_data=active_data,
+                        dataset_name=local_up_path,
+                        sample_size=active_data.get("sample_size", 5) or 5,
+                    )
+                    updated_data["dataset_name"] = up_sig[0]
+                    if isinstance(updated_data.get("telemetry"), dict):
+                        updated_data["telemetry"]["dataset_name"] = up_sig[0]
+                    st.session_state["_attack_page_last_uploaded_sig"] = up_sig
+                    set_active_assessment(updated_data)
+                    st.rerun()
+                except Exception as ds_err:
+                    st.session_state["_attack_page_last_uploaded_sig"] = up_sig
+                    st.error(f"Could not load uploaded dataset: {ds_err}")
+
+        if load_clicked:
+            target_ds = None
+            display_name = None
+            if uploaded_ds is not None:
+                target_ds = _save_uploaded_eval_file(uploaded_ds)
+                display_name = getattr(uploaded_ds, "name", None)
+            elif inline_ds_id.strip():
+                target_ds = inline_ds_id.strip()
+
+            if target_ds:
+                try:
+                    updated_data = attach_dataset_to_assessment(
+                        active_data=active_data,
+                        dataset_name=target_ds,
+                        sample_size=active_data.get("sample_size", 5) or 5,
+                    )
+                    if display_name:
+                        updated_data["dataset_name"] = display_name
+                        if isinstance(updated_data.get("telemetry"), dict):
+                            updated_data["telemetry"]["dataset_name"] = display_name
+                    set_active_assessment(updated_data)
+                    st.rerun()
+                except Exception as ds_err:
+                    st.error(f"Could not load dataset: {ds_err}")
+
+    if missing_real_dataset:
+        st.info("Add an evaluation dataset to run attacks.")
+        _render_eval_dataset_controls()
+    else:
+        ds_disp = active_data.get("dataset_name", "Evaluation Dataset")
+        ds_tot = active_data.get("total_dataset_samples", 0)
+        ds_shape = active_data.get("batch_tensor_shape", "N/A")
+        st.success(f"Evaluation Dataset Ready: `{ds_disp}` ({ds_tot:,} samples | Batch shape: `{ds_shape}`)")
+        with st.expander("Change / Load Another Evaluation Dataset", expanded=False):
+            _render_eval_dataset_controls()
 
     model_adapter = active_data["adapter"]
     domain = active_data.get("domain", "image")
@@ -1085,10 +1157,23 @@ elif stage == "attack_config":
         f"~{total_p / 1e6:.2f}M ({total_p:,} params)" if total_p else "Not available"
     )
     device_disp = active_data.get("device") or meta_dict.get("Device") or "CPU"
+    supports_gradients = bool(
+        getattr(getattr(model_adapter, "capabilities", None), "supports_gradients", False)
+    )
     threat_badge = (
         "THREAT MODEL: WHITE-BOX GRADIENT ACCESS"
-        if "White-Box" in str(active_data.get("gradient_access", "White-Box"))
-        else "THREAT MODEL: BLACK-BOX ACCESS"
+        if supports_gradients
+        else "THREAT MODEL: BLACK-BOX QUERY ACCESS"
+    )
+    threat_label = "White-Box" if supports_gradients else "Black-Box"
+    threat_desc = (
+        "AdverScan evaluates your model under a <strong>White-Box</strong> threat model. The attack engine leverages complete "
+        "access to the model's loss landscape, forward activation maps, and backpropagation gradients to construct minimal "
+        "adversarial perturbations. Only verified canonical attacks implemented in the backend engine are presented below."
+        if supports_gradients
+        else "AdverScan evaluates your model under a <strong>Black-Box</strong> threat model. The attack engine queries model "
+        "predictions/probabilities without requiring backpropagation gradients or internal model weights. Only verified "
+        "canonical black-box attacks compatible with your model are presented below."
     )
 
     st.markdown(
@@ -1122,9 +1207,7 @@ elif stage == "attack_config":
                 Domain Context: {domain.upper()} ADVERSARIAL ROBUSTNESS
             </div>
             <div style="color: var(--text-secondary); font-size: 0.85rem; line-height: 1.5; margin-top: 0.35rem;">
-                AdverScan evaluates your model under a <strong>White-Box</strong> threat model. The attack engine leverages complete
-                access to the model's loss landscape, forward activation maps, and backpropagation gradients to construct minimal
-                adversarial perturbations. Only verified canonical attacks implemented in the backend engine are presented below.
+                {threat_desc}
             </div>
         </div>
         """,
@@ -1225,7 +1308,7 @@ elif stage == "attack_config":
             f"**Methodology**: `{selected_attack.get('category', 'Gradient-based')}`"
         )
         st.markdown(
-            f"**Threat Model**: `{selected_attack.get('attack_type', selected_attack.get('threat_model', 'White-Box'))}`"
+            f"**Threat Model**: `{selected_attack.get('attack_type', selected_attack.get('threat_model', threat_label))}`"
         )
     with col_spec2:
         norms_list = selected_attack.get("supported_norms", ["Linf"])

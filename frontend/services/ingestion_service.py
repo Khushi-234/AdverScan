@@ -22,6 +22,7 @@ from app.evaluation.dataset_loader.factory import (
 from app.ingestion.exceptions import (
     ConfigurationError,
     DatasetFormatError,
+    MissingDependencyError,
     ModelIngestionError,
     ModelLoadError,
     ModelValidationError,
@@ -33,6 +34,20 @@ from app.ingestion.exceptions import (
 from app.ingestion.pipeline import IngestionResult, ingest_model
 from app.ingestion.presets import KNOWN_DATASET_SAMPLE_COUNTS, MODEL_PRESETS
 from app.ingestion.utils.model_utils import clear_hf_repo_cache
+
+
+_MODEL_INGESTION_CACHE: Dict[Tuple[Any, ...], IngestionResult] = {}
+_MAX_MODEL_CACHE_ENTRIES = 8
+
+
+def clear_model_ingestion_cache(model_id: Optional[str] = None) -> None:
+    """Clear cached IngestionResult objects (all or for a specific model_id)."""
+    if model_id is None:
+        _MODEL_INGESTION_CACHE.clear()
+        return
+    clean = str(model_id).strip()
+    for k in [key for key in _MODEL_INGESTION_CACHE if key[0] == clean]:
+        _MODEL_INGESTION_CACHE.pop(k, None)
 
 
 def get_available_presets() -> Dict[str, Dict[str, Any]]:
@@ -355,6 +370,213 @@ def get_dataset_population_info(
     }
 
 
+def _extract_model_feature_schema(adapter: Any, raw_model: Any, metadata: Any) -> Tuple[Any, Any, Any, Optional[int]]:
+    """Extract feature names, raw feature names, preprocessing info, and expected feature count."""
+    model_feature_names = (
+        getattr(adapter, "feature_names", None)
+        or getattr(raw_model, "feature_names", None)
+        or (getattr(metadata, "extra_info", {}) or {}).get("feature_names")
+    )
+    model_raw_features = (
+        getattr(adapter, "raw_input_features", None)
+        or getattr(raw_model, "raw_input_features", None)
+        or (getattr(metadata, "extra_info", {}) or {}).get("raw_feature_names")
+    )
+    model_preprocessing = (
+        getattr(adapter, "preprocessing_info", None)
+        or getattr(raw_model, "preprocessing_info", None)
+    )
+    expected_num_features = None
+    if model_feature_names:
+        expected_num_features = len(model_feature_names)
+    elif hasattr(raw_model, "num_features") and callable(raw_model.num_features):
+        expected_num_features = int(raw_model.num_features())
+    elif hasattr(raw_model, "n_features_in_"):
+        expected_num_features = int(getattr(raw_model, "n_features_in_"))
+    elif getattr(metadata, "input_shape", None) and len(metadata.input_shape) >= 1:
+        expected_num_features = int(metadata.input_shape[-1])
+    return model_feature_names, model_raw_features, model_preprocessing, expected_num_features
+
+
+_URL_DATASET_CACHE: Dict[str, str] = {}
+
+
+def _download_dataset_url(url: str) -> str:
+    """
+    Download an external dataset URL (http/https) to a cached temporary file.
+    Reuses the cached file if it still exists on disk to avoid repeated downloads on reruns.
+    """
+    import tempfile
+    import urllib.parse
+    import urllib.request
+
+    cached = _URL_DATASET_CACHE.get(url)
+    if cached and Path(cached).is_file():
+        return cached
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise DatasetFormatError(f"Invalid dataset URL '{url}': only http/https URLs are supported.")
+
+    suffix = Path(parsed.path).suffix.lower()
+    if suffix not in (".csv", ".tsv", ".json", ".jsonl", ".txt", ".parquet", ".npy", ".npz", ".pt", ".pth"):
+        suffix = ".csv"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "AdverScan/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            max_bytes = 200 * 1024 * 1024
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise DatasetFormatError(f"Dataset URL '{url}' exceeds 200 MB limit.")
+            if not data.strip():
+                raise DatasetFormatError(f"Dataset URL '{url}' returned empty content.")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix="adverscan_ds_") as tmp:
+            tmp.write(data)
+            local_path = tmp.name
+        _URL_DATASET_CACHE[url] = local_path
+        return local_path
+    except DatasetFormatError:
+        raise
+    except Exception as exc:
+        raise DatasetFormatError(f"Failed to download dataset from URL '{url}': {exc}") from exc
+
+
+def attach_dataset_to_assessment(
+    active_data: Dict[str, Any],
+    dataset_name: str,
+    sample_size: int = 5,
+) -> Dict[str, Any]:
+    """
+    Resolve and attach an evaluation dataset to an already-ingested assessment dict
+    WITHOUT re-ingesting or re-deserializing the model.
+    """
+    adapter = active_data.get("adapter")
+    raw_model = active_data.get("raw_model")
+    metadata = active_data.get("metadata")
+    if adapter is None:
+        raise ConfigurationError("No ingested model adapter found in active session.")
+
+    clean_ds = str(dataset_name or "").strip()
+    if not clean_ds:
+        raise ConfigurationError("Dataset identifier or path must not be empty.")
+
+    clean_id = str(active_data.get("model_identifier") or getattr(metadata, "model_id", "") or "").strip()
+    resolved_domain = str(active_data.get("domain") or getattr(metadata, "data_domain", None) or "tabular").lower().replace("_", "-")
+    model_feature_names, model_raw_features, model_preprocessing, expected_num_features = _extract_model_feature_schema(
+        adapter, raw_model, metadata
+    )
+
+    loader_dataset_target = (
+        _download_dataset_url(clean_ds)
+        if clean_ds.lower().startswith(("http://", "https://"))
+        else clean_ds
+    )
+
+    loader = get_dataset_loader(
+        dataset_name=loader_dataset_target,
+        data_domain=resolved_domain,
+        processor_name=(getattr(metadata, "processor_name", None) or clean_id),
+        split=f"test[:{sample_size}]",
+        batch_size=sample_size,
+        model_id=clean_id,
+        feature_names=model_feature_names,
+        raw_input_features=model_raw_features,
+        preprocessing_info=model_preprocessing,
+        expected_num_features=expected_num_features,
+    )
+
+    test_inputs = None
+    test_labels = None
+    for batch in loader.iterate_batches():
+        test_inputs = batch[0]
+        test_labels = batch[1]
+        break
+
+    if test_inputs is None or test_labels is None:
+        raise DatasetFormatError(f"Dataset '{clean_ds}' produced no evaluation samples.")
+
+    sample_probe = test_inputs[:1] if hasattr(test_inputs, "__getitem__") else test_inputs
+    try:
+        _ = adapter.predict(sample_probe)
+    except Exception as compat_exc:
+        raise DatasetFormatError(
+            f"Loaded dataset is incompatible with model prediction interface: {compat_exc}"
+        ) from compat_exc
+
+    fitted_prep = getattr(loader, "fitted_preprocessor", None)
+    if fitted_prep is not None:
+        try:
+            adapter.tabular_preprocessor = fitted_prep
+        except Exception:
+            pass
+
+    actual_samples = _get_input_sample_count(test_inputs, default=sample_size)
+    if hasattr(loader, "__len__"):
+        try:
+            total_samples = int(len(loader))
+        except Exception:
+            total_samples = actual_samples
+    else:
+        pop_info = get_dataset_population_info(
+            dataset_name=clean_ds,
+            data_domain=resolved_domain,
+            model_identifier=clean_id,
+        )
+        total_samples = int(pop_info["total_samples"]) if pop_info.get("resolved") else actual_samples
+
+    observed_input_shape, batch_shape_str = _get_input_shape_desc(test_inputs)
+    orig_fc = getattr(loader, "original_feature_count", None)
+    proc_fc = getattr(loader, "processed_feature_count", None)
+    prep_summary = getattr(loader, "preprocessing_summary", None)
+
+    updated = dict(active_data)
+    updated.update({
+        "test_inputs": test_inputs,
+        "test_labels": test_labels,
+        "dataset_name": clean_ds,
+        "dataset_resolved": True,
+        "dataset_status": "DATASET_READY",
+        "dataset_source": "real_dataset",
+        "is_synthetic_dataset": False,
+        "dataset_fallback_reason": None,
+        "sample_size": actual_samples,
+        "total_dataset_samples": total_samples,
+        "batch_tensor_shape": batch_shape_str,
+        "original_feature_count": orig_fc,
+        "processed_feature_count": proc_fc,
+        "preprocessing_summary": prep_summary,
+        "tabular_preprocessor": fitted_prep,
+    })
+    telemetry = dict(updated.get("telemetry") or {})
+    telemetry.update({
+        "dataset_name": clean_ds,
+        "dataset_resolved": True,
+        "total_dataset_samples": total_samples,
+        "is_synthetic_dataset": False,
+        "dataset_source": "real_dataset",
+        "dataset_fallback_reason": None,
+        "batch_shape": batch_shape_str,
+        "sample_count": actual_samples,
+        "original_feature_count": orig_fc,
+        "processed_feature_count": proc_fc,
+        "preprocessing_summary": prep_summary,
+    })
+    if observed_input_shape is not None:
+        telemetry["input_shape"] = str(observed_input_shape)
+        updated["input_shape"] = str(observed_input_shape)
+    updated["telemetry"] = telemetry
+
+    meta_dict = dict(updated.get("metadata_dict") or {})
+    meta_dict.update({
+        "Dataset": clean_ds,
+        "Total Dataset Samples": f"{total_samples:,}",
+        "Dataset Source": "Real Dataset",
+    })
+    updated["metadata_dict"] = meta_dict
+    return updated
+
+
 def format_rejection_guidance(err: Exception) -> Dict[str, str]:
     """Return plain-language message and actionable next step for typed R1..R6 rejections."""
     reason = getattr(err, "rejection_reason", None)
@@ -367,6 +589,13 @@ def format_rejection_guidance(err: Exception) -> Dict[str, str]:
         "R5": ("Unsupported task (forecasting, regression, or generation).", "AdverScan supports classification models only in image, text, tabular, and time-series domains."),
         "R6": ("Required runtime dependency is missing.", "Install the missing package shown in the error message and retry ingestion."),
     }
+    if reason == "R4" and ("non-allowlisted" in msg.lower() or "restricted unpickler" in msg.lower()):
+        return {
+            "reason": "R4",
+            "summary": "Restricted unpickler rejected an unsafe or non-allowlisted class.",
+            "next_step": "Do not load untrusted pickle/joblib artifacts with custom globals; export the model to a safer format (e.g. ONNX) or verify class allowlist.",
+            "detail": msg,
+        }
     if reason in guidance:
         summary, next_step = guidance[reason]
         return {"reason": reason, "summary": summary, "next_step": next_step, "detail": msg}
@@ -424,24 +653,47 @@ def load_model_and_dataset(
     # Clear cached HF repo metadata on fresh ingestion requests so retries/switches never use stale metadata
     if force_refresh and isinstance(model_identifier, str):
         clear_hf_repo_cache(clean_id)
+        clear_model_ingestion_cache(clean_id)
 
-    # Step 1: Ingest model using existing backend ingestion pipeline and measure time
+    # Step 1: Ingest model (reusing cached IngestionResult when force_refresh=False)
     t0 = time.time()
+    cache_key = (
+        clean_id,
+        dataset_name,
+        data_domain,
+        exec_framework,
+        exec_device,
+        bool(unsafe_allow_pickle),
+        bool(trust_remote_code),
+    )
+    cached_ing = (
+        _MODEL_INGESTION_CACHE.get(cache_key)
+        if (not force_refresh and isinstance(model_identifier, str))
+        else None
+    )
     try:
-        ingestion_res: IngestionResult = ingest_model(
-            model_path=model_identifier,
-            dataset_name=dataset_name,
-            data_domain=data_domain,
-            framework=exec_framework,
-            device=exec_device,
-            unsafe_allow_pickle=bool(unsafe_allow_pickle),
-            trust_remote_code=bool(trust_remote_code),
-        )
+        if cached_ing is not None:
+            ingestion_res = cached_ing
+        else:
+            ingestion_res = ingest_model(
+                model_path=model_identifier,
+                dataset_name=dataset_name,
+                data_domain=data_domain,
+                framework=exec_framework,
+                device=exec_device,
+                unsafe_allow_pickle=bool(unsafe_allow_pickle),
+                trust_remote_code=bool(trust_remote_code),
+            )
+            if isinstance(model_identifier, str):
+                if len(_MODEL_INGESTION_CACHE) >= _MAX_MODEL_CACHE_ENTRIES:
+                    _MODEL_INGESTION_CACHE.pop(next(iter(_MODEL_INGESTION_CACHE)))
+                _MODEL_INGESTION_CACHE[cache_key] = ingestion_res
     except (
         ModelLoadError,
         ModelValidationError,
         ConfigurationError,
         DatasetFormatError,
+        MissingDependencyError,
         UnsafeModelError,
         UnsupportedDomainError,
         UnsupportedModelError,
@@ -604,7 +856,11 @@ def load_model_and_dataset(
             loader = get_dataset_loader(
                 dataset_name=resolved_dataset,
                 data_domain=resolved_domain,
-                processor_name=metadata.processor_name or clean_id,
+                processor_name=(
+                    (metadata.processor_name or clean_id)
+                    if type(adapter).__name__ == "HuggingFaceAdapter"
+                    else None
+                ),
                 split=f"test[:{sample_size}]",
                 batch_size=sample_size,
                 data=dataset_data,
@@ -794,7 +1050,21 @@ def load_model_and_dataset(
     acceptance_level = getattr(ingestion_res, "acceptance_level", "ACCEPTED_FULL")
     rejection_reason = getattr(ingestion_res, "rejection_reason", None)
     attempts = getattr(ingestion_res, "attempts", [])
-    warnings_list = getattr(ingestion_res, "warnings", [])
+    warnings_list = list(getattr(ingestion_res, "warnings", []) or [])
+    label_alignment_accuracy: Optional[float] = None
+    label_alignment_warning: Optional[str] = None
+    if dataset_resolved and not is_synthetic_dataset and adapter is not None and test_inputs is not None and test_labels is not None:
+        label_alignment_accuracy, label_alignment_warning = _check_dataset_label_alignment(
+            adapter=adapter,
+            loader=loader,
+            test_inputs=test_inputs,
+            test_labels=test_labels,
+            num_classes=num_classes,
+            max_samples=100,
+        )
+        if label_alignment_warning:
+            warnings_list.append(label_alignment_warning)
+
     synthetic_smoke = bool((getattr(metadata, "extra_info", {}) or {}).get("synthetic_smoke", False))
     caps_obj = getattr(adapter, "capabilities", None)
     capabilities_dict = {
@@ -818,6 +1088,8 @@ def load_model_and_dataset(
         "rejection_reason": rejection_reason,
         "attempts": attempts,
         "warnings": warnings_list,
+        "label_alignment_accuracy": label_alignment_accuracy,
+        "label_alignment_warning": label_alignment_warning,
         "synthetic_smoke": synthetic_smoke,
         "capabilities": capabilities_dict,
         "dataset_status": dataset_status,
@@ -850,6 +1122,102 @@ def load_model_and_dataset(
         "ingestion_time": ingestion_time,
         "gradient_access": gradient_access,
     }
+
+
+def _check_dataset_label_alignment(
+    adapter: Any,
+    loader: Any,
+    test_inputs: Any,
+    test_labels: Any,
+    num_classes: Any,
+    max_samples: int = 100,
+) -> Tuple[Optional[float], Optional[str]]:
+    """
+    Run the model on up to `max_samples` from the loaded dataset and compute accuracy.
+    If accuracy < 1/num_classes, return a non-blocking warning about label alignment.
+    """
+    import numpy as np
+
+    try:
+        batches: List[Tuple[Any, Any]] = []
+        if loader is not None and hasattr(loader, "iterate_batches"):
+            try:
+                collected = 0
+                for batch in loader.iterate_batches():
+                    bx, by = batch[0], batch[1]
+                    n_b = _get_input_sample_count(bx, default=0)
+                    if n_b <= 0:
+                        continue
+                    rem = max_samples - collected
+                    if n_b > rem:
+                        bx = _slice_sample_probe(bx, rem)
+                        by = by[:rem]
+                        n_b = rem
+                    batches.append((bx, by))
+                    collected += n_b
+                    if collected >= max_samples:
+                        break
+            except Exception:
+                batches = []
+
+        if not batches:
+            n_t = min(max_samples, _get_input_sample_count(test_inputs, default=0))
+            if n_t > 0:
+                batches = [(_slice_sample_probe(test_inputs, n_t), test_labels[:n_t])]
+
+        if not batches:
+            return None, None
+
+        all_preds: List[int] = []
+        all_targets: List[int] = []
+        inferred_classes = 0
+
+        for bx, by in batches:
+            out = adapter.predict(bx)
+            if isinstance(out, torch.Tensor):
+                out_np = out.detach().cpu().numpy()
+            else:
+                out_np = np.asarray(out)
+            if out_np.ndim >= 2 and out_np.shape[-1] > 1:
+                inferred_classes = max(inferred_classes, int(out_np.shape[-1]))
+                pred_cls = np.argmax(out_np, axis=-1).reshape(-1)
+            else:
+                flat = out_np.reshape(-1)
+                pred_cls = (flat > 0.5).astype(np.int64) if np.issubdtype(flat.dtype, np.floating) else flat.astype(np.int64)
+
+            if isinstance(by, torch.Tensor):
+                y_np = by.detach().cpu().numpy().reshape(-1).astype(np.int64)
+            else:
+                y_np = np.asarray(by).reshape(-1).astype(np.int64)
+
+            n = min(len(pred_cls), len(y_np))
+            all_preds.extend(pred_cls[:n].tolist())
+            all_targets.extend(y_np[:n].tolist())
+
+        total = len(all_targets)
+        if total == 0:
+            return None, None
+
+        k_classes = 0
+        if isinstance(num_classes, (int, float)) and int(num_classes) > 1:
+            k_classes = int(num_classes)
+        elif inferred_classes > 1:
+            k_classes = inferred_classes
+        else:
+            k_classes = max(2, len(set(all_targets)))
+
+        correct = sum(1 for p, y in zip(all_preds, all_targets) if int(p) == int(y))
+        acc = correct / float(total)
+        chance = 1.0 / float(k_classes)
+        if acc < chance:
+            warn = (
+                f"labels may not match the model's class order "
+                f"(accuracy {acc:.1%} < chance {chance:.1%} on {total} samples)."
+            )
+            return acc, warn
+        return acc, None
+    except Exception:
+        return None, None
 
 
 def _slice_sample_probe(inputs: Any, count: int = 1) -> Any:

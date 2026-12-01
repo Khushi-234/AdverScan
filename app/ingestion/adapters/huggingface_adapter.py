@@ -107,6 +107,13 @@ class HuggingFaceAdapter(BaseModelAdapter):
         if isinstance(inputs, torch.Tensor):
             return inputs.to(self._device)
 
+        # Normalize text-like sequences (np.ndarray, tuple, pandas Series, list of text dicts) to List[str]
+        # before Mapping/items check because pandas.Series also exposes .items().
+        from app.ingestion.processors.text_processor import normalize_text_inputs
+        normalized_texts = normalize_text_inputs(inputs)
+        if normalized_texts is not None:
+            inputs = normalized_texts
+
         # Dictionary or Mapping of tensors (e.g. from tokenizer, BatchEncoding, or AutoImageProcessor)
         if isinstance(inputs, Mapping) or hasattr(inputs, "items"):
             return {
@@ -168,6 +175,73 @@ class HuggingFaceAdapter(BaseModelAdapter):
 
         raise TypeError(f"Unsupported input type for HuggingFaceAdapter: {type(inputs)}")
 
+    def _forward_logits(self, prepared: Any, **kwargs: Any) -> torch.Tensor:
+        if isinstance(prepared, dict):
+            outputs = self._model(**prepared, **kwargs)
+        else:
+            outputs = self._model(prepared, **kwargs)
+
+        logits = getattr(
+            outputs,
+            "logits",
+            getattr(
+                outputs,
+                "prediction_logits",
+                getattr(outputs, "prediction_outputs", outputs),
+            ),
+        )
+        if hasattr(outputs, "get") and callable(getattr(outputs, "get")):
+            if "prediction_outputs" in outputs and logits is outputs:
+                logits = outputs["prediction_outputs"]
+            elif "logits" in outputs and logits is outputs:
+                logits = outputs["logits"]
+        if hasattr(logits, "last_hidden_state"):
+            logits = logits.last_hidden_state
+        if isinstance(logits, torch.Tensor) and logits.ndim == 3 and self.data_domain != "time-series":
+            logits = logits[:, 0, :]  # Pool CLS representation
+        return logits
+
+    def _run_inference(self, prepared: Any, batch_size: Optional[int] = None, **kwargs: Any) -> torch.Tensor:
+        with torch.inference_mode():
+            if batch_size is None or batch_size <= 0:
+                return self._forward_logits(prepared, **kwargs)
+
+            n_samples: Optional[int] = None
+            if isinstance(prepared, dict):
+                n_samples = next(
+                    (v.shape[0] for v in prepared.values() if isinstance(v, torch.Tensor) and v.ndim > 0),
+                    None,
+                )
+            elif isinstance(prepared, torch.Tensor) and prepared.ndim > 0:
+                n_samples = prepared.shape[0]
+
+            if n_samples is None or n_samples == 0:
+                return self._forward_logits(prepared, **kwargs)
+
+            chunks = []
+            idx = 0
+            cur_bs = min(int(batch_size), n_samples)
+            while idx < n_samples:
+                end = min(idx + cur_bs, n_samples)
+                if isinstance(prepared, dict):
+                    sub_batch = {
+                        k: (v[idx:end] if isinstance(v, torch.Tensor) and v.ndim > 0 and v.shape[0] == n_samples else v)
+                        for k, v in prepared.items()
+                    }
+                else:
+                    sub_batch = prepared[idx:end]
+                try:
+                    chunks.append(self._forward_logits(sub_batch, **kwargs))
+                    idx = end
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower() and cur_bs > 1:
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        cur_bs = max(1, cur_bs // 2)
+                        continue
+                    raise
+            return torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
+
     def predict(
         self,
         inputs: Any,
@@ -185,33 +259,10 @@ class HuggingFaceAdapter(BaseModelAdapter):
         Returns:
             Model logits or prediction tensor / numpy array.
         """
+        batch_size = kwargs.pop("batch_size", None)
         self._model.eval()
         prepared = self._prepare_inputs(inputs)
-
-        with torch.no_grad():
-            if isinstance(prepared, dict):
-                outputs = self._model(**prepared, **kwargs)
-            else:
-                outputs = self._model(prepared, **kwargs)
-
-            logits = getattr(
-                outputs,
-                "logits",
-                getattr(
-                    outputs,
-                    "prediction_logits",
-                    getattr(outputs, "prediction_outputs", outputs),
-                ),
-            )
-            if hasattr(outputs, "get") and callable(getattr(outputs, "get")):
-                if "prediction_outputs" in outputs and logits is outputs:
-                    logits = outputs["prediction_outputs"]
-                elif "logits" in outputs and logits is outputs:
-                    logits = outputs["logits"]
-            if hasattr(logits, "last_hidden_state"):
-                logits = logits.last_hidden_state
-            if isinstance(logits, torch.Tensor) and logits.ndim == 3 and self.data_domain != "time-series":
-                logits = logits[:, 0, :]  # Pool CLS representation
+        logits = self._run_inference(prepared, batch_size=batch_size, **kwargs)
 
         if return_numpy:
             return logits.cpu().numpy()
@@ -221,20 +272,22 @@ class HuggingFaceAdapter(BaseModelAdapter):
         self,
         inputs: Any,
         return_numpy: bool = False,
+        batch_size: int = 32,
         **kwargs: Any
     ) -> Union[torch.Tensor, np.ndarray]:
         """
-        Perform batch prediction on input data.
+        Perform memory-safe batch prediction on input data with automatic OOM fallback.
 
         Args:
             inputs: Batch of inputs.
             return_numpy: If True, returns predictions as numpy array.
+            batch_size: Maximum micro-batch size (halved automatically on OOM).
             **kwargs: Extra parameters.
 
         Returns:
             Batch model prediction tensor or numpy array.
         """
-        return self.predict(inputs, return_numpy=return_numpy, **kwargs)
+        return self.predict(inputs, return_numpy=return_numpy, batch_size=batch_size, **kwargs)
 
     def get_logits(
         self,
@@ -253,16 +306,10 @@ class HuggingFaceAdapter(BaseModelAdapter):
         Returns:
             Logits tensor or numpy array.
         """
+        batch_size = kwargs.pop("batch_size", None)
         self._model.eval()
         prepared = self._prepare_inputs(inputs)
-
-        with torch.no_grad():
-            if isinstance(prepared, dict):
-                outputs = self._model(**prepared, **kwargs)
-            else:
-                outputs = self._model(prepared, **kwargs)
-
-            logits = getattr(outputs, "logits", getattr(outputs, "prediction_logits", outputs))
+        logits = self._run_inference(prepared, batch_size=batch_size, **kwargs)
 
         if return_numpy:
             return logits.cpu().numpy()

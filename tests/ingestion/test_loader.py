@@ -99,7 +99,7 @@ def test_pytorch_loader_state_dict_missing_class():
         weights_path = Path(tmpdir) / "weights.pth"
         torch.save(model.state_dict(), weights_path)
 
-        with pytest.raises(ModelLoadError, match="no model_class or model structure was provided"):
+        with pytest.raises(ModelLoadError, match="no model_class, Hugging Face config.json, or timm/torchvision architecture matched"):
             loader.load(weights_path)
 
 

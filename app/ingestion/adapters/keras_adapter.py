@@ -88,6 +88,26 @@ class KerasAdapter(BaseModelAdapter):
     def train(self, mode: bool = True) -> "KerasAdapter":
         return self
 
+    def _get_expected_input_shape(self) -> Optional[tuple]:
+        """Inspect Keras Model or TFSMLayer for its expected input shape."""
+        in_shape = getattr(self._model, "input_shape", None) or getattr(self._model, "_savedmodel_input_shape", None)
+        if isinstance(in_shape, list) and in_shape:
+            in_shape = in_shape[0]
+        if isinstance(in_shape, (tuple, list)) and len(in_shape) >= 2:
+            return tuple(in_shape)
+        sig = getattr(getattr(self._model, "call_endpoint_fn", None), "structured_input_signature", None)
+        if isinstance(sig, tuple) and len(sig) == 2:
+            args_sig, kwargs_sig = sig
+            candidates = list(args_sig or ()) + list((kwargs_sig or {}).values())
+            for spec in candidates:
+                shape_obj = getattr(spec, "shape", None)
+                if shape_obj is not None:
+                    try:
+                        return tuple(shape_obj.as_list())
+                    except Exception:
+                        pass
+        return None
+
     def _to_numpy(self, inputs: Any) -> Any:
         if isinstance(inputs, torch.Tensor):
             return inputs.detach().cpu().numpy()
@@ -107,6 +127,22 @@ class KerasAdapter(BaseModelAdapter):
         **kwargs: Any,
     ) -> Union[torch.Tensor, np.ndarray]:
         x_in = self._to_numpy(inputs)
+        clean_domain = (self.data_domain or "").strip().lower().replace("_", "-")
+        if isinstance(x_in, np.ndarray) and x_in.ndim == 3 and clean_domain in ("time-series", "timeseries"):
+            # Canonical pipeline layout is [batch, channels, steps]; Keras expects [batch, steps, channels].
+            actual_channels, actual_steps = int(x_in.shape[1]), int(x_in.shape[2])
+            exp_shape = self._get_expected_input_shape()
+            if exp_shape is not None and len(exp_shape) == 3:
+                exp_steps, exp_channels = exp_shape[1], exp_shape[2]
+                if exp_steps is not None and actual_steps != int(exp_steps):
+                    raise ValueError(
+                        f"Time-series length mismatch: model expects {int(exp_steps)} steps, dataset has {actual_steps}"
+                    )
+                if exp_channels is not None and actual_channels != int(exp_channels):
+                    raise ValueError(
+                        f"Time-series channel mismatch: model expects {int(exp_channels)} channels, dataset has {actual_channels}"
+                    )
+            x_in = np.transpose(x_in, (0, 2, 1))
         if hasattr(self._model, "predict"):
             out = self._model.predict(x_in, verbose=0) if "verbose" not in kwargs else self._model.predict(x_in, **kwargs)
         else:

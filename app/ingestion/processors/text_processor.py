@@ -8,6 +8,59 @@ import torch
 from app.ingestion.processors.base_processor import BaseProcessor
 
 
+_TEXT_DICT_KEYS = ("text", "sentence", "sms", "message", "content", "premise", "input", "document", "review", "utterance", "query", "passage")
+
+
+def normalize_text_inputs(inputs: Any) -> Optional[List[str]]:
+    """
+    Normalize text-like inputs (str, list/tuple of str or text dicts, np.ndarray of str,
+    pandas Series) into List[str]. Returns None if inputs are not text-like.
+    """
+    from collections.abc import Mapping
+
+    if isinstance(inputs, str):
+        return [inputs]
+
+    # pandas Series / Index
+    if hasattr(inputs, "tolist") and "pandas" in getattr(type(inputs), "__module__", ""):
+        raw_items = inputs.tolist()
+    elif hasattr(inputs, "dtype") and hasattr(inputs, "tolist"):
+        # numpy array: only treat as text if string/unicode or object array of str/dict
+        if getattr(inputs.dtype, "kind", "") in ("U", "S"):
+            raw_items = inputs.ravel().tolist()
+        elif getattr(inputs.dtype, "kind", "") == "O":
+            raw_items = inputs.ravel().tolist()
+        else:
+            return None
+    elif isinstance(inputs, (list, tuple)):
+        raw_items = list(inputs)
+    else:
+        return None
+
+    if len(raw_items) == 0:
+        return []
+
+    first = raw_items[0]
+    if isinstance(first, str):
+        return [str(x) for x in raw_items]
+    if isinstance(first, Mapping):
+        out: List[str] = []
+        for item in raw_items:
+            if isinstance(item, Mapping):
+                val = None
+                for k in _TEXT_DICT_KEYS:
+                    if k in item:
+                        val = item[k]
+                        break
+                if val is None and item:
+                    val = next(iter(item.values()))
+                out.append("" if val is None else str(val))
+            else:
+                out.append(str(item))
+        return out
+    return None
+
+
 class TextProcessor(BaseProcessor):
     """
     Standard text input processor.
@@ -58,8 +111,11 @@ class TextProcessor(BaseProcessor):
         into tokenized tensors suitable for transformer text models.
         """
         from collections.abc import Mapping
-        # If inputs is already a dict or mapping of tensors
-        if isinstance(inputs, Mapping) or hasattr(inputs, "items"):
+        # Normalize text-like sequences first (pandas.Series also exposes .items())
+        normalized = normalize_text_inputs(inputs)
+        if normalized is not None:
+            texts = normalized
+        elif isinstance(inputs, Mapping) or hasattr(inputs, "items"):
             output_dict = {}
             for k, v in inputs.items():
                 if isinstance(v, torch.Tensor):
@@ -67,14 +123,11 @@ class TextProcessor(BaseProcessor):
                 else:
                     output_dict[k] = v
             return output_dict
-
-        # If inputs is already a raw tensor (e.g. pre-tokenized input_ids)
-        if isinstance(inputs, torch.Tensor):
+        elif isinstance(inputs, torch.Tensor):
             t = inputs.to(self._device) if self._device is not None else inputs
             return {"input_ids": t, "attention_mask": torch.ones_like(t)}
-
-        # If inputs is str or list of str
-        texts: List[str] = [inputs] if isinstance(inputs, str) else list(inputs)
+        else:
+            texts = [str(x) for x in list(inputs)]
 
         if self._tokenizer is not None:
             tokenized = self._tokenizer(

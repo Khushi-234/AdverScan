@@ -181,6 +181,8 @@ class PyTorchLoader(BaseModelLoader):
                 meta = _parse_yaml_frontmatter(text)
                 for key in ("model_name", "architecture", "base_model"):
                     cand = meta.get(key)
+                    if isinstance(cand, list) and cand:
+                        cand = cand[0]
                     if isinstance(cand, str) and cand.strip():
                         inst = PyTorchLoader._try_timm_or_torchvision(cand.strip(), state_dict)
                         if inst is not None:
@@ -193,27 +195,41 @@ class PyTorchLoader(BaseModelLoader):
     def _try_timm_or_torchvision(name: str, state_dict: dict) -> Optional[nn.Module]:
         """Instantiate a timm or torchvision architecture by explicit name if shapes match."""
         clean = name.split("/")[-1].strip()
+        clean_norm = clean.lower().replace("-", "")
         num_classes = None
         for k, v in state_dict.items():
-            if any(k.endswith(s) for s in ("fc.weight", "classifier.weight", "head.weight", "head.fc.weight")) and hasattr(v, "shape") and len(v.shape) == 2:
+            if any(
+                k.endswith(s)
+                for s in ("fc.weight", "fc.1.weight", "classifier.weight", "classifier.1.weight", "head.weight", "head.fc.weight")
+            ) and hasattr(v, "shape") and len(v.shape) == 2:
                 num_classes = int(v.shape[0])
                 break
+
+        def _adapt_seq_head(m: nn.Module) -> nn.Module:
+            if "fc.1.weight" in state_dict and hasattr(m, "fc") and isinstance(m.fc, nn.Linear):
+                in_f = m.fc.in_features
+                out_f = num_classes or int(state_dict["fc.1.weight"].shape[0])
+                m.fc = nn.Sequential(nn.Dropout(0.5), nn.Linear(in_f, out_f))
+            return m
+
         try:
             import timm
-            if clean in timm.list_models():
-                kwargs = {"pretrained": False}
-                if num_classes:
-                    kwargs["num_classes"] = num_classes
-                return timm.create_model(clean, **kwargs)
+            for cand_name in (clean, clean_norm):
+                if cand_name in timm.list_models():
+                    kwargs = {"pretrained": False}
+                    if num_classes:
+                        kwargs["num_classes"] = num_classes
+                    return _adapt_seq_head(timm.create_model(cand_name, **kwargs))
         except Exception:
             pass
         try:
             import torchvision.models as tvm
-            if hasattr(tvm, clean) and callable(getattr(tvm, clean)):
-                kwargs = {"weights": None}
-                if num_classes:
-                    kwargs["num_classes"] = num_classes
-                return getattr(tvm, clean)(**kwargs)
+            for cand_name in (clean, clean_norm):
+                if hasattr(tvm, cand_name) and callable(getattr(tvm, cand_name)):
+                    kwargs = {"weights": None}
+                    if num_classes:
+                        kwargs["num_classes"] = num_classes
+                    return _adapt_seq_head(getattr(tvm, cand_name)(**kwargs))
         except Exception:
             pass
         return None

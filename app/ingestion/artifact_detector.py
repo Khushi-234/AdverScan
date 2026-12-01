@@ -392,7 +392,22 @@ class ModelArtifactDetector:
             with open(file_path, "rb") as f:
                 head = f.read(64)
             if head.startswith(b"PK\x03\x04"):
-                return "zip_keras"
+                low_name = file_path.name.lower()
+                if low_name.endswith((".pt", ".pth", ".ckpt", ".bin")):
+                    return "zip_torch"
+                if low_name.endswith(".keras"):
+                    return "zip_keras"
+                import zipfile
+                try:
+                    with zipfile.ZipFile(file_path, "r") as zf:
+                        names = zf.namelist()[:32]
+                    if any(n.endswith("data.pkl") or n.endswith("/data.pkl") for n in names):
+                        return "zip_torch"
+                    if "config.json" in names and any(n.endswith(".h5") or n == "metadata.json" for n in names):
+                        return "zip_keras"
+                except Exception:
+                    pass
+                return "zip_archive"
             if head.startswith(b"\x89HDF\r\n\x1a\n"):
                 return "hdf5_h5"
             stripped = head.lstrip()
@@ -492,6 +507,11 @@ class ModelArtifactDetector:
                 candidates.append(RankedCandidate("tree", fname, 0.96, [f"CatBoost artifact {fname}"], "catboost"))
             elif low.endswith(".onnx"):
                 candidates.append(RankedCandidate("onnx", fname, 0.95, [f"ONNX artifact {fname}"], "onnx"))
+            elif low.endswith((".safetensors", ".pt", ".pth", ".ckpt", ".bin")) or magic == "zip_torch":
+                if cfg_kind == "transformers":
+                    candidates.append(RankedCandidate("huggingface", fname, 0.95, [f"Transformers config + {fname}"], "huggingface"))
+                else:
+                    candidates.append(RankedCandidate("pytorch", fname, 0.85, [f"PyTorch weights {fname}"], "pytorch"))
             elif low.endswith((".keras", ".h5", ".hdf5")) or low == "saved_model.pb" or magic in ("zip_keras", "hdf5_h5"):
                 candidates.append(RankedCandidate("keras", fname, 0.93, [f"Keras/TF artifact {fname}"], "keras"))
             elif low.endswith((".joblib", ".pkl", ".pickle")):
@@ -510,11 +530,6 @@ class ModelArtifactDetector:
                     conf = 0.94 if (cfg_kind in ("autotrain", "skops") or "sklearn" in pickle_mods) else 0.88
                     candidates.append(RankedCandidate("sklearn", fname, conf, ev, "sklearn"))
                     candidates.append(RankedCandidate("tree", fname, 0.60, ev, "xgboost"))
-            elif low.endswith((".safetensors", ".pt", ".pth", ".ckpt", ".bin")):
-                if cfg_kind == "transformers":
-                    candidates.append(RankedCandidate("huggingface", fname, 0.95, [f"Transformers config + {fname}"], "huggingface"))
-                else:
-                    candidates.append(RankedCandidate("pytorch", fname, 0.85, [f"PyTorch weights {fname}"], "pytorch"))
 
         if cfg_kind == "transformers" and not any(c.loader == "huggingface" for c in candidates):
             candidates.append(RankedCandidate("huggingface", "config.json", 0.90, ["Transformers config.json"], "huggingface"))

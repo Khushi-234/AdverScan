@@ -285,3 +285,90 @@ def test_c3_streamlit_apptest_hf_ingestion_no_exception():
         assert "0 REAL SAMPLES" not in unres_text
         assert "Model-Only Ingestion Mode" not in unres_text
 
+
+def test_c4_apptest_attack_page_load_dataset_no_consent_error(tmp_path: Path):
+    """Ingest mocked sklearn adapter with consent, go to Attack Engine, click Load Dataset, assert no consent error & sample count shown."""
+    import joblib
+    from sklearn.tree import DecisionTreeClassifier
+    from streamlit.testing.v1 import AppTest
+    from app.ingestion.adapters.sklearn_adapter import SklearnAdapter
+    from app.ingestion.pipeline import IngestionResult
+
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((12, 4)).astype(np.float32)
+    y = rng.integers(0, 2, size=12)
+    clf = DecisionTreeClassifier(max_depth=2, random_state=0).fit(X, y)
+    model_path = tmp_path / "clf.joblib"
+    joblib.dump(clf, str(model_path))
+
+    csv_path = tmp_path / "eval.csv"
+    lines = ["f0,f1,f2,f3,target"]
+    for i in range(12):
+        lines.append(f"{X[i,0]:.4f},{X[i,1]:.4f},{X[i,2]:.4f},{X[i,3]:.4f},{int(y[i])}")
+    csv_path.write_text("\n".join(lines), encoding="utf-8")
+
+    sk_adapter = SklearnAdapter(clf, data_domain="tabular")
+    sk_meta = ModelMetadata(model_id=str(model_path), model_name="clf", data_domain="tabular", framework="sklearn", num_classes=2)
+    mock_res = IngestionResult(adapter=sk_adapter, metadata=sk_meta, acceptance_level="ACCEPTED_LIMITED")
+
+    def _mock_ingest(model_path=None, unsafe_allow_pickle=False, **kwargs):
+        if not unsafe_allow_pickle:
+            raise UnsafeModelError("Security risk: Refusing to deserialize model without explicit user consent.")
+        return mock_res
+
+    app_path = str(Path(__file__).resolve().parents[2] / "frontend" / "streamlit_app.py")
+    with patch("frontend.services.ingestion_service.ingest_model", side_effect=_mock_ingest):
+        at = AppTest.from_file(app_path, default_timeout=20)
+        at.run()
+        [b for b in at.button if "Model Ingestion" in b.label or "Start Model Assessment" in b.label][0].click()
+        at.run()
+
+        # Choose Local Model Path and enter joblib path
+        src_radios = [r for r in at.radio if "Local Model Path" in (r.options or [])]
+        if src_radios:
+            src_radios[0].set_value("Local Model Path")
+            at.run()
+        path_inputs = [t for t in at.text_input if "Model File" in t.label or "Path" in t.label]
+        if path_inputs:
+            path_inputs[0].set_value(str(model_path))
+            at.run()
+
+        # First click triggers pickle consent prompt; grant consent and ingest
+        [b for b in at.button if "Ingest & Validate Model" in b.label][0].click()
+        at.run()
+        consent_cbs = [c for c in at.checkbox if "unsafe_allow_pickle" in c.label or "pickle" in c.label.lower()]
+        if consent_cbs:
+            consent_cbs[0].set_value(True)
+            at.run()
+            [b for b in at.button if "Ingest & Validate Model" in b.label][0].click()
+            at.run()
+
+        assert len(at.exception) == 0
+
+        # Navigate to Attack Engine page
+        proc_btns = [b for b in at.button if "Proceed to Attack Discovery" in b.label]
+        assert proc_btns
+        proc_btns[0].click()
+        at.run()
+
+        # Verify Black-Box threat model text (never White-Box for SklearnAdapter)
+        page_md = " ".join(getattr(m, "value", "") for m in at.markdown)
+        assert "BLACK-BOX QUERY ACCESS" in page_md
+        assert "WHITE-BOX GRADIENT ACCESS" not in page_md
+
+        # Enter CSV path in inline Load Dataset field and click Load Dataset
+        ds_inputs = [t for t in at.text_input if t.key == "attack_page_dataset_input"]
+        assert ds_inputs
+        ds_inputs[0].set_value(str(csv_path))
+        at.run()
+        [b for b in at.button if b.key == "attack_page_load_ds_btn"][0].click()
+        at.run()
+
+        assert len(at.exception) == 0
+        all_err = " ".join(getattr(e, "value", "") for e in at.error)
+        assert "Security risk:" not in all_err
+        assert "unsafe_allow_pickle" not in all_err
+        # Sample count shown (12 samples available / Dataset Samples)
+        post_text = " ".join(getattr(m, "value", "") for m in (list(at.markdown) + list(at.caption) + list(at.info)))
+        assert "12" in post_text
+

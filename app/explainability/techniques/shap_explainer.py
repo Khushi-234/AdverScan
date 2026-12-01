@@ -135,26 +135,110 @@ class SHAPExplainer(BaseExplainer):
         assert shap is not None
 
         try:
+            from collections.abc import Mapping
+
             batch_size = int(kwargs.get("batch_size", 64))
             max_evals = int(kwargs.get("shap_max_evals", kwargs.get("max_evals", 100)))
             max_text_length = kwargs.get("max_text_length", 128)
-            tokenizer = kwargs.get("tokenizer", getattr(model, "tokenizer", None))
 
-            # 1. Text input handling
-            if (modality == Modality.TEXT) or (isinstance(inputs, (list, tuple, str)) and (isinstance(inputs, str) or (inputs and isinstance(inputs[0], str)))):
-                text_list = [inputs] if isinstance(inputs, str) else list(inputs)
+            # Resolve tokenizer across model, adapter, and processor
+            tokenizer = kwargs.get("tokenizer") or getattr(model, "tokenizer", None)
+            if tokenizer is None:
+                proc = getattr(model, "processor", None)
+                if proc is not None:
+                    tokenizer = getattr(proc, "_tokenizer", None) or getattr(proc, "tokenizer", None)
+                    if tokenizer is None and hasattr(proc, "decode"):
+                        tokenizer = proc
+            if tokenizer is None:
+                tokenizer = getattr(unwrap_model(model), "tokenizer", None)
 
-                def text_predict_fn(texts: List[str]) -> np.ndarray:
+            def _build_text_masker(tok: Any) -> Any:
+                if not hasattr(shap, "maskers") or not hasattr(shap.maskers, "Text"):
+                    raise ValueError("shap.maskers.Text is unavailable in the installed shap package.")
+                if tok is not None:
+                    try:
+                        m = shap.maskers.Text(tok)
+                        if m is not None:
+                            return m
+                    except Exception:
+                        pass
+                m = shap.maskers.Text(r"\W+")
+                if m is None:
+                    raise ValueError("Failed to initialize a valid shap.maskers.Text masker.")
+                return m
+
+            def _prepare_bg(inp_np: np.ndarray, bg_raw: Any, strategy: str) -> np.ndarray:
+                if bg_raw is not None:
+                    bg = to_numpy(bg_raw)
+                    if bg.size == 0:
+                        bg = np.zeros((1,) + inp_np.shape[1:], dtype=inp_np.dtype)
+                    elif bg.ndim == 1 and inp_np.ndim == 2:
+                        bg = bg.reshape(1, -1)
+                    if len(bg) > 100:
+                        bg = bg[:100]
+                    if strategy == "mean" and len(bg) > 1:
+                        bg = np.mean(bg, axis=0, keepdims=True)
+                else:
+                    bg = np.zeros((1,) + inp_np.shape[1:], dtype=inp_np.dtype)
+                if not np.all(np.isfinite(bg)):
+                    bg = np.nan_to_num(bg, nan=0.0, posinf=0.0, neginf=0.0)
+                return np.asarray(bg, dtype=np.float32)
+
+            def _build_tabular_masker(bg_2d: np.ndarray) -> Any:
+                if bg_2d is None or bg_2d.size == 0 or bg_2d.ndim != 2:
+                    raise ValueError(
+                        f"Invalid background array for SHAP tabular masker: "
+                        f"shape={getattr(bg_2d, 'shape', None)}"
+                    )
+                if hasattr(shap, "maskers"):
+                    pref = str(kwargs.get("masker_type", "independent")).lower()
+                    if pref == "partition" and hasattr(shap.maskers, "Partition") and bg_2d.shape[1] > 1:
+                        try:
+                            m = shap.maskers.Partition(bg_2d)
+                            if m is not None:
+                                return m
+                        except Exception:
+                            pass
+                    if hasattr(shap.maskers, "Independent"):
+                        m = shap.maskers.Independent(bg_2d)
+                        if m is not None:
+                            return m
+                return bg_2d
+
+            # 1. Text input handling (raw strings OR tokenized Mapping with tokenizer)
+            is_text_mod = modality == Modality.TEXT or (
+                isinstance(modality, str) and modality.strip().lower() == "text"
+            )
+            is_raw_text = isinstance(inputs, str) or (
+                isinstance(inputs, (list, tuple)) and len(inputs) > 0 and isinstance(inputs[0], str)
+            )
+            text_list: Optional[List[str]] = None
+            if is_raw_text:
+                text_list = [inputs] if isinstance(inputs, str) else [str(t) for t in inputs]
+            elif is_text_mod and (isinstance(inputs, Mapping) or hasattr(inputs, "items")) and "input_ids" in inputs:
+                if tokenizer is not None and hasattr(tokenizer, "batch_decode"):
+                    try:
+                        text_list = tokenizer.batch_decode(inputs["input_ids"], skip_special_tokens=True)
+                    except Exception:
+                        text_list = None
+
+            if text_list is not None:
+                if len(text_list) == 0:
+                    raise ValueError("Cannot compute SHAP text explanation on empty text input list.")
+
+                def text_predict_fn(texts: Any) -> np.ndarray:
+                    txt_seq = [str(t) for t in (list(texts) if not isinstance(texts, str) else [texts])]
                     return predict_proba_np(
                         model,
-                        texts,
+                        txt_seq,
                         output_mode=output_mode,
                         batch_size=batch_size,
                         max_text_length=max_text_length,
                         tokenizer=tokenizer,
                     )
 
-                explainer = shap.Explainer(text_predict_fn)
+                text_masker = _build_text_masker(tokenizer)
+                explainer = shap.Explainer(text_predict_fn, text_masker)
                 try:
                     shap_values = explainer(text_list, max_evals=max_evals)
                 except Exception:
@@ -173,8 +257,13 @@ class SHAPExplainer(BaseExplainer):
                     "attribution": values.tolist() if isinstance(values, np.ndarray) else values,
                 }
 
-            # 2. Tensor / array inputs (tabular, image, timeseries)
-            inputs_np = to_numpy(inputs)
+            # 2. Tensor / array inputs (tabular, image, timeseries, or tokenized fallback)
+            if (isinstance(inputs, Mapping) or hasattr(inputs, "items")) and "input_ids" in inputs:
+                inputs_np = to_numpy(inputs["input_ids"]).astype(np.float32)
+            else:
+                inputs_np = to_numpy(inputs)
+            if inputs_np.size == 0:
+                raise ValueError("Cannot compute SHAP explanation on empty input array.")
             if inputs_np.ndim == 1:
                 inputs_np = inputs_np.reshape(1, -1)
 
@@ -182,16 +271,9 @@ class SHAPExplainer(BaseExplainer):
             def predict_fn(x: np.ndarray) -> np.ndarray:
                 return predict_proba_np(model, x, output_mode=output_mode, batch_size=batch_size)
 
-            # Prepare background dataset respecting baseline_strategy
+            # Prepare and validate background dataset
             baseline_strategy = kwargs.get("baseline_strategy", "mean")
-            if background_inputs is not None:
-                bg_np = to_numpy(background_inputs)
-                if len(bg_np) > 100:
-                    bg_np = bg_np[:100]
-                if baseline_strategy == "mean" and len(bg_np) > 1:
-                    bg_np = np.mean(bg_np, axis=0, keepdims=True)
-            else:
-                bg_np = np.zeros_like(inputs_np)
+            bg_np = _prepare_bg(inputs_np, background_inputs, baseline_strategy)
 
             # Helper for 4D image patch/grid KernelExplainer
             def _explain_image_patches(img_arr: np.ndarray) -> np.ndarray:
@@ -294,11 +376,14 @@ class SHAPExplainer(BaseExplainer):
                         x_reshaped = x_flat.reshape((-1,) + input_shape[1:])
                         return predict_fn(x_reshaped)
 
-                    explainer = shap.Explainer(flat_predict_fn, flat_bg)
+                    flat_masker = _build_tabular_masker(flat_bg)
+                    effective_flat_evals = max(max_evals, 2 * flat_inputs.shape[1] + 1)
                     try:
-                        shap_values = explainer(flat_inputs, max_evals=max_evals)
+                        explainer = shap.Explainer(flat_predict_fn, flat_masker)
+                        shap_values = explainer(flat_inputs, max_evals=effective_flat_evals)
                     except Exception:
-                        shap_values = explainer(flat_inputs)
+                        k_exp = shap.KernelExplainer(flat_predict_fn, flat_bg)
+                        shap_values = k_exp.shap_values(flat_inputs, nsamples=min(100, effective_flat_evals))
                     raw_vals = shap_values.values if hasattr(shap_values, "values") else np.asarray(shap_values)
 
                     # Reshape back to input dimensions
@@ -319,15 +404,32 @@ class SHAPExplainer(BaseExplainer):
                             values = raw_vals
                             orig_shape = tuple(values.shape)
                 else:
-                    # Tabular 2D data
+                    # Tabular 2D data: try TreeExplainer for compatible tree models first, else validated Independent/Partition masker
+                    if TreeSHAPExplainer().is_compatible(Modality.TABULAR, model) and not "_Reconstructed" in type(unwrap_model(model)).__name__:
+                        tree_res = TreeSHAPExplainer().explain(
+                            model,
+                            inputs_np,
+                            target_class=target_class,
+                            background_inputs=bg_np,
+                            **kwargs,
+                        )
+                        if tree_res.get("status") == "success":
+                            return tree_res
+
                     num_features = inputs_np.shape[1] if inputs_np.ndim > 1 else inputs_np.shape[0]
                     effective_max_evals = max(max_evals, 2 * num_features + 1)
-                    explainer = shap.Explainer(predict_fn, bg_np)
+                    tab_masker = _build_tabular_masker(bg_np)
                     try:
-                        shap_values = explainer(inputs_np, max_evals=effective_max_evals)
+                        explainer = shap.Explainer(predict_fn, tab_masker)
+                        try:
+                            shap_values = explainer(inputs_np, max_evals=effective_max_evals)
+                        except Exception:
+                            shap_values = explainer(inputs_np)
+                        values = shap_values.values if hasattr(shap_values, "values") else np.asarray(shap_values)
                     except Exception:
-                        shap_values = explainer(inputs_np)
-                    values = shap_values.values if hasattr(shap_values, "values") else np.asarray(shap_values)
+                        k_explainer = shap.KernelExplainer(predict_fn, bg_np)
+                        nsamples = int(kwargs.get("nsamples", min(100, effective_max_evals)))
+                        values = k_explainer.shap_values(inputs_np, nsamples=nsamples)
 
                     if isinstance(values, list):
                         orig_shape = [tuple(v.shape) for v in values]
@@ -351,11 +453,16 @@ class SHAPExplainer(BaseExplainer):
         except Exception as e:
             import traceback
             tb_str = traceback.format_exc()
+            model_name = type(unwrap_model(model)).__name__
             return {
                 "status": "error",
                 "executed": False,
                 "technique": "shap",
-                "message": f"SHAP computation error: {type(e).__name__}: {str(e)}",
+                "message": (
+                    f"SHAP computation error for model '{model_name}' "
+                    f"(modality={modality}, explainer=SHAPExplainer): "
+                    f"{type(e).__name__}: {str(e)}"
+                ),
                 "exception_type": type(e).__name__,
                 "traceback": tb_str,
                 "attribution": None,

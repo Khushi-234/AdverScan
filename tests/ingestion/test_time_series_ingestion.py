@@ -244,8 +244,17 @@ def test_forecasting_model_detected_from_architecture_and_pipeline_tag():
     mock_config.architectures = ["PatchTSTForPrediction"]
     mock_config.pipeline_tag = "time-series-forecasting"
 
+    fake_hf_info = {
+        "is_model_repo": True,
+        "repo_type": "model",
+        "framework": "huggingface",
+        "domain": "time-series",
+        "files": ["config.json", "model.safetensors"],
+        "rejection_reason": None,
+    }
     loader = HuggingFaceLoader()
-    with patch("transformers.AutoConfig.from_pretrained", return_value=mock_config), \
+    with patch("app.ingestion.utils.model_utils.detect_hf_repo_info", return_value=fake_hf_info), \
+         patch("transformers.AutoConfig.from_pretrained", return_value=mock_config), \
          patch("app.ingestion.loader.huggingface_loader.hf_hub_download", side_effect=Exception("offline")):
         with pytest.raises(UnsupportedTaskError) as exc_info:
             loader.load("mock/forecasting-model", domain="time-series")
@@ -365,8 +374,17 @@ def test_ingest_huggingface_time_series_classifier():
                 inp = inp.squeeze(-1)
             return MockPatchTSTOutput(self.linear(inp))
 
+    fake_hf_info = {
+        "is_model_repo": True,
+        "repo_type": "model",
+        "framework": "huggingface",
+        "domain": "time-series",
+        "files": ["config.json", "model.safetensors"],
+        "rejection_reason": None,
+    }
     mock_model = MockPatchTSTModel()
-    with patch.object(HuggingFaceLoader, "load", return_value=mock_model):
+    with patch.object(HuggingFaceLoader, "load", return_value=mock_model), \
+         patch("app.ingestion.utils.model_utils.detect_hf_repo_info", return_value=fake_hf_info):
         sample = torch.randn(2, 14, 1)
         result = ingest_model(
             model_path="mock/patchtst-classifier",

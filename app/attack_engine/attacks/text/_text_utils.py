@@ -449,6 +449,21 @@ def forward_pass_embeddings(
     """
     raw_model = get_raw_model(model)
 
+    # Align embeddings dtype/device with downstream floating parameters (preserves autograd)
+    target_dtype = embeddings.dtype
+    target_device = embeddings.device
+    for p in raw_model.parameters():
+        if p is not embedding_layer.weight and p.is_floating_point():
+            target_dtype = p.dtype
+            target_device = p.device
+            break
+    if embeddings.dtype != target_dtype or embeddings.device != target_device:
+        embeddings = embeddings.to(dtype=target_dtype, device=target_device)
+    if attention_mask is not None and attention_mask.device != target_device:
+        attention_mask = attention_mask.to(device=target_device)
+    if input_ids.device != target_device:
+        input_ids = input_ids.to(device=target_device)
+
     # 1. Try Hugging Face inputs_embeds keyword argument
     try:
         if attention_mask is not None:

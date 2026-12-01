@@ -7,7 +7,7 @@ import os
 import re
 import zipfile
 from pathlib import Path
-from typing import Any, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple
 import torch
 from PIL import Image
 from datasets import Dataset, Image as HFImage, load_dataset
@@ -55,11 +55,28 @@ class HFVisionDatasetLoader(BaseDatasetLoader):
         self.split = split
         self.batch_size = batch_size
 
-        # Load Hugging Face dataset split with fallback if requested split does not exist
+        # Load Hugging Face dataset split (prefer streaming for sliced splits like 'test[:4]' to avoid multi-GB downloads)
+        import itertools
         import app.evaluation.dataset_loader as dl_pkg
         _load_ds = getattr(dl_pkg, "load_dataset", load_dataset)
+
+        def _try_load_split(target_split: str):
+            m_slice = re.match(r"^([a-zA-Z0-9_]+)\[:(\d+)\]$", target_split.strip())
+            if m_slice:
+                base_sp, limit_n = m_slice.group(1), int(m_slice.group(2))
+                try:
+                    stream_ds = _load_ds(resolved_name, split=base_sp, streaming=True)
+                    rows = list(itertools.islice(iter(stream_ds), limit_n))
+                    if rows:
+                        return Dataset.from_list(rows)
+                except TypeError:
+                    pass
+                except Exception:
+                    pass
+            return _load_ds(resolved_name, split=target_split)
+
         try:
-            self._dataset = _load_ds(resolved_name, split=split)
+            self._dataset = _try_load_split(split)
         except Exception as e_initial:
             # Fallback to 'train' if 'test' split is unavailable in this dataset repository
             # Preserve sample slice (e.g., [:100]) if present in split specification
@@ -68,12 +85,12 @@ class HFVisionDatasetLoader(BaseDatasetLoader):
                 slice_suffix = split[split.index("[") : split.index("]") + 1]
             fallback_split = f"train{slice_suffix}"
             try:
-                self._dataset = _load_ds(resolved_name, split=fallback_split)
+                self._dataset = _try_load_split(fallback_split)
                 self.split = fallback_split
             except Exception:
                 try:
-                    self._dataset = _load_ds(resolved_name, split="train")
-                    self.split = "train"
+                    self._dataset = _try_load_split(f"train{slice_suffix}" if slice_suffix else "train")
+                    self.split = fallback_split if slice_suffix else "train"
                 except Exception:
                     if "imagenet" in resolved_name.lower():
                         import logging
@@ -235,16 +252,39 @@ class HFVisionDatasetLoader(BaseDatasetLoader):
 
         raise KeyError("Dataset sample does not contain a valid image payload or path bytes.")
 
+    _VISION_BATCH_CACHE: Dict[Tuple[Any, ...], List[Tuple[torch.Tensor, torch.Tensor, List[int]]]] = {}
+
     def iterate_batches(
         self,
     ) -> Generator[Tuple[torch.Tensor, torch.Tensor, List[int]], None, None]:
         """
         Yield mini-batches of preprocessed tensors and ground-truth targets.
+        Caches decoded/resized/normalized batches to avoid redundant preprocessing.
 
         Yields:
             Tuple of (pixel_values_tensor, target_labels_tensor, class_ids_list)
         """
+        if getattr(self, "_cached_batches", None) is not None:
+            for b in self._cached_batches:
+                yield b
+            return
+
+        cache_key = (
+            self._dataset_name,
+            self.split,
+            self.processor_name,
+            self.batch_size,
+            len(self._dataset),
+        )
+        mod_cached = self._VISION_BATCH_CACHE.get(cache_key)
+        if mod_cached is not None:
+            self._cached_batches = mod_cached
+            for b in mod_cached:
+                yield b
+            return
+
         total_samples = len(self._dataset)
+        produced: List[Tuple[torch.Tensor, torch.Tensor, List[int]]] = []
 
         for i in range(0, total_samples, self.batch_size):
             try:
@@ -292,5 +332,11 @@ class HFVisionDatasetLoader(BaseDatasetLoader):
                 pixel_values = torch.stack([preprocess(img) for img in images])
 
             targets_tensor = torch.tensor(targets, dtype=torch.long)
+            batch_tuple = (pixel_values, targets_tensor, targets)
+            produced.append(batch_tuple)
+            yield batch_tuple
 
-            yield pixel_values, targets_tensor, targets
+        self._cached_batches = produced
+        if len(self._VISION_BATCH_CACHE) >= 8:
+            self._VISION_BATCH_CACHE.pop(next(iter(self._VISION_BATCH_CACHE)))
+        self._VISION_BATCH_CACHE[cache_key] = produced

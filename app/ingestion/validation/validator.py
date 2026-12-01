@@ -105,18 +105,27 @@ class ModelValidator:
                 "AdverScan currently supports time-series classification models only; forecasting models are not supported."
             )
 
-        # 5. Validate processor/model compatibility
+        # 5. Validate processor/model compatibility using leaf name whole-token matching
         if processor_name is not None:
             if not isinstance(processor_name, str) or not processor_name.strip():
                 raise ModelValidationError("Validation error: 'processor_name' must be a non-empty string when provided.")
-            lower_proc = processor_name.lower()
-            if clean_domain == "image" and any(k in lower_proc for k in ("bert", "gpt", "roberta", "t5", "tokenizer", "timeseries", "time-series", "tabular")):
+            import re
+            proc_leaf = processor_name.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+            proc_tokens = {t for t in re.split(r"[^a-z0-9]+", proc_leaf) if t}
+            has_time_series_token = (
+                "timeseries" in proc_tokens
+                or "time-series" in proc_leaf
+                or ("time" in proc_tokens and "series" in proc_tokens)
+            )
+            text_tokens = {"bert", "gpt", "roberta", "t5", "tokenizer"}
+            image_tokens = {"vit", "resnet", "convnext", "imageprocessor"}
+            if clean_domain == "image" and (proc_tokens & text_tokens or has_time_series_token or "tabular" in proc_tokens):
                 raise ModelValidationError(f"Incompatible processor '{processor_name}' specified for image domain model.")
-            if clean_domain == "text" and any(k in lower_proc for k in ("vit", "resnet", "convnext", "imageprocessor", "timeseries", "time-series", "tabular")):
+            if clean_domain == "text" and (proc_tokens & image_tokens or has_time_series_token or "tabular" in proc_tokens):
                 raise ModelValidationError(f"Incompatible processor '{processor_name}' specified for text domain model.")
-            if clean_domain == "time-series" and any(k in lower_proc for k in ("bert", "gpt", "roberta", "t5", "tokenizer", "vit", "resnet", "convnext", "imageprocessor", "tabular")):
+            if clean_domain == "time-series" and (proc_tokens & (text_tokens | image_tokens) or "tabular" in proc_tokens):
                 raise ModelValidationError(f"Incompatible processor '{processor_name}' specified for time-series domain model.")
-            if clean_domain == "tabular" and any(k in lower_proc for k in ("bert", "gpt", "roberta", "t5", "tokenizer", "vit", "resnet", "convnext", "imageprocessor", "timeseries", "time-series")):
+            if clean_domain == "tabular" and (proc_tokens & (text_tokens | image_tokens) or has_time_series_token):
                 raise ModelValidationError(f"Incompatible processor '{processor_name}' specified for tabular domain model.")
 
         # 6. Supported image/text configuration

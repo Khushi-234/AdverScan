@@ -808,7 +808,7 @@ def execute_configured_attack(
                 if list(raw_model.parameters())
                 else torch.device("cpu")
             )
-            with torch.no_grad():
+            with torch.inference_mode():
                 raw_model.eval()
 
                 # Clean confidences & predictions
@@ -861,12 +861,43 @@ def execute_configured_attack(
         finally:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+    elif hasattr(model, "predict"):
+        try:
+            with torch.inference_mode():
+                out_c = _extract_model_logits(model.predict(inputs))
+                if isinstance(out_c, torch.Tensor) and out_c.ndim >= 2:
+                    is_probs = bool((out_c >= -1e-5).all() and (out_c <= 1.0 + 1e-5).all() and torch.allclose(out_c.sum(dim=-1), torch.ones(out_c.size(0), device=out_c.device), atol=1e-2))
+                    clean_confs = (out_c.max(dim=-1).values if is_probs else F.softmax(out_c, dim=-1).max(dim=-1).values).cpu()
+                    if orig_preds is None:
+                        orig_preds = out_c.argmax(dim=-1).cpu()
+                if attack_res.adversarial_examples is not None:
+                    out_a = _extract_model_logits(model.predict(attack_res.adversarial_examples))
+                    if isinstance(out_a, torch.Tensor) and out_a.ndim >= 2:
+                        is_probs_a = bool((out_a >= -1e-5).all() and (out_a <= 1.0 + 1e-5).all() and torch.allclose(out_a.sum(dim=-1), torch.ones(out_a.size(0), device=out_a.device), atol=1e-2))
+                        adv_confs = (out_a.max(dim=-1).values if is_probs_a else F.softmax(out_a, dim=-1).max(dim=-1).values).cpu()
+                        if adv_preds is None:
+                            adv_preds = out_a.argmax(dim=-1).cpu()
+        except Exception:
+            pass
 
     # Accuracy calculations
     total_samples = len(labels) if hasattr(labels, "__len__") else 1
     labels_tensor = (
         labels if isinstance(labels, torch.Tensor) else torch.as_tensor(labels)
     )
+    m_classes = getattr(model, "classes_", None)
+    if m_classes is None:
+        m_classes = getattr(raw_model, "classes_", None)
+    if m_classes is not None and len(m_classes) > 0:
+        try:
+            cls_list = [int(c) for c in m_classes]
+            if cls_list != list(range(len(cls_list))):
+                cls_to_idx = {c: idx for idx, c in enumerate(cls_list)}
+                lbl_vals = [int(v) for v in labels_tensor.tolist()]
+                if all(v in cls_to_idx for v in lbl_vals):
+                    labels_tensor = torch.tensor([cls_to_idx[v] for v in lbl_vals], dtype=torch.long)
+        except (TypeError, ValueError):
+            pass
 
     clean_correct = 0
     adv_correct = 0

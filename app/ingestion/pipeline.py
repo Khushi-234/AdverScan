@@ -288,6 +288,7 @@ def ingest_model(
             candidates.append(RankedCandidate("huggingface", None, 0.2, ["Fallback Hugging Face loader"], "huggingface"))
 
         raw_model = None
+        first_exc: Optional[Exception] = None
         last_exc: Optional[Exception] = None
         for cand in candidates:
             try:
@@ -321,8 +322,20 @@ def ingest_model(
                     raw_model = onnxruntime.InferenceSession(local_onnx)
                     framework_clean = "onnx"
                 elif cand.loader == "pytorch":
+                    pt_target: Any = target_model_path
+                    if not p_local.exists() and isinstance(target_model_path, str) and "/" in target_model_path:
+                        from huggingface_hub import hf_hub_download
+                        repo_files = (hf_info or {}).get("files", []) if "hf_info" in locals() else []
+                        for aux_name in ("README.md", "config.json"):
+                            if aux_name in repo_files:
+                                try:
+                                    hf_hub_download(str(target_model_path), aux_name)
+                                except Exception:
+                                    pass
+                        if cand.artifact:
+                            pt_target = hf_hub_download(str(target_model_path), cand.artifact)
                     raw_model = PyTorchLoader().load(
-                        target_model_path,
+                        pt_target,
                         model_class=model_class,
                         device=target_device,
                         **kwargs,
@@ -348,6 +361,8 @@ def ingest_model(
                 })
                 raise
             except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
                 last_exc = exc
                 cat = classify_exception(exc)
                 attempts.append({
@@ -360,12 +375,13 @@ def ingest_model(
                 if getattr(exc, "rejection_reason", None) in ("R1", "R2"):
                     raise
         if raw_model is None:
+            primary_exc = first_exc or last_exc
             raise ModelLoadError(
-                f"All candidate loaders failed for '{target_model_path}': {last_exc}",
-                category=classify_exception(last_exc) if last_exc else ErrorCategory.OTHER,
-                rejection_reason=getattr(last_exc, "rejection_reason", None),
+                f"All candidate loaders failed for '{target_model_path}': {primary_exc}",
+                category=classify_exception(primary_exc) if primary_exc else ErrorCategory.OTHER,
+                rejection_reason=getattr(primary_exc, "rejection_reason", None),
                 attempts=attempts,
-            ) from last_exc
+            ) from primary_exc
     elif framework_clean == "sklearn":
         loader: BaseModelLoader = SklearnLoader()
         allow_pickle = kwargs.pop("unsafe_allow_pickle", False)

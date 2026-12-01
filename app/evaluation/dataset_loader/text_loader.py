@@ -2,7 +2,7 @@
 Text dataset loader for Hugging Face NLP and text classification datasets.
 """
 
-from typing import Any, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple
 import torch
 from datasets import load_dataset
 
@@ -15,12 +15,13 @@ class HFTextDatasetLoader(BaseDatasetLoader):
     Discovers text and label columns, tokenizes inputs using Hugging Face AutoTokenizer, and yields mini-batches.
     """
 
-    TEXT_CANDIDATES = ["text", "sentence", "content", "premise", "input", "document", "review", "utterance", "query", "passage"]
+    TEXT_CANDIDATES = ["text", "sentence", "sms", "message", "content", "premise", "input", "document", "review", "utterance", "query", "passage"]
     LABEL_CANDIDATES = ["label", "labels", "target", "class", "category", "sentiment", "intent", "topic", "tag"]
 
     DATASET_ALIASES = {
         "sst2": "stanfordnlp/sst2",
         "glue/sst2": "stanfordnlp/sst2",
+        "sms_spam": "ucirvine/sms_spam",
         "imdb": "stanfordnlp/imdb",
         "ag_news": "fancyzhx/ag_news",
         "cardiffnlp/tweet_eval": ("cardiffnlp/tweet_eval", "sentiment"),
@@ -43,6 +44,25 @@ class HFTextDatasetLoader(BaseDatasetLoader):
         self.max_length = max_length
 
         def _load_hf_ds(target, split="test"):
+
+            import itertools
+            import re as _re
+            from datasets import Dataset as _HFDataset
+
+            m_slice = _re.match(r"^([a-zA-Z0-9_]+)\[:(\d+)\]$", str(split).strip())
+            if m_slice:
+                base_sp, limit_n = m_slice.group(1), int(m_slice.group(2))
+                try:
+                    stream_ds = (
+                        load_dataset(target[0], target[1], split=base_sp, streaming=True)
+                        if isinstance(target, (tuple, list))
+                        else load_dataset(target, split=base_sp, streaming=True)
+                    )
+                    rows = list(itertools.islice(iter(stream_ds), limit_n))
+                    if rows:
+                        return _HFDataset.from_list(rows)
+                except Exception:
+                    pass
             if isinstance(target, (tuple, list)):
                 return load_dataset(target[0], target[1], split=split)
             return load_dataset(target, split=split)
@@ -152,10 +172,33 @@ class HFTextDatasetLoader(BaseDatasetLoader):
     def __len__(self) -> int:
         return len(self._dataset)
 
+    _TEXT_BATCH_CACHE: Dict[Tuple[Any, ...], List[Tuple[Any, torch.Tensor, List[int]]]] = {}
+
     def iterate_batches(
         self,
     ) -> Generator[Tuple[Any, torch.Tensor, List[int]], None, None]:
+        if getattr(self, "_cached_batches", None) is not None:
+            for b in self._cached_batches:
+                yield b
+            return
+
+        cache_key = (
+            self._dataset_name,
+            self.split,
+            self.tokenizer_name,
+            self.batch_size,
+            self.max_length,
+            len(self._dataset),
+        )
+        mod_cached = self._TEXT_BATCH_CACHE.get(cache_key)
+        if mod_cached is not None:
+            self._cached_batches = mod_cached
+            for b in mod_cached:
+                yield b
+            return
+
         total_samples = len(self._dataset)
+        produced: List[Tuple[Any, torch.Tensor, List[int]]] = []
 
         for i in range(0, total_samples, self.batch_size):
             batch_samples = self._dataset[i : i + self.batch_size]
@@ -194,4 +237,11 @@ class HFTextDatasetLoader(BaseDatasetLoader):
                 batch_inputs = texts
 
             targets_tensor = torch.tensor(targets, dtype=torch.long)
-            yield batch_inputs, targets_tensor, targets
+            batch_tuple = (batch_inputs, targets_tensor, targets)
+            produced.append(batch_tuple)
+            yield batch_tuple
+
+        self._cached_batches = produced
+        if len(self._TEXT_BATCH_CACHE) >= 8:
+            self._TEXT_BATCH_CACHE.pop(next(iter(self._TEXT_BATCH_CACHE)))
+        self._TEXT_BATCH_CACHE[cache_key] = produced

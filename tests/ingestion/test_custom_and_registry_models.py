@@ -69,7 +69,16 @@ def test_registry_preset_lookup_and_ingestion():
     """Test that a preset model in model_registry.py is automatically resolved."""
     mock_model = MockVisionModel(num_classes=43)
 
+    fake_hf_info = {
+        "is_model_repo": True,
+        "repo_type": "model",
+        "framework": "huggingface",
+        "domain": "image",
+        "files": ["config.json", "model.safetensors"],
+        "rejection_reason": None,
+    }
     with patch.object(HuggingFaceLoader, "load", return_value=mock_model), \
+         patch("app.ingestion.utils.model_utils.detect_hf_repo_info", return_value=fake_hf_info), \
          patch("transformers.AutoImageProcessor.from_pretrained", return_value=MagicMock()):
         sample_img = torch.randn(1, 3, 224, 224)
         result = ingest_model(
@@ -103,7 +112,16 @@ def test_custom_user_provided_model_not_in_registry():
 
     mock_model = MockVisionModel(num_classes=8)
 
+    fake_hf_info = {
+        "is_model_repo": True,
+        "repo_type": "model",
+        "framework": "huggingface",
+        "domain": "image",
+        "files": ["config.json", "model.safetensors"],
+        "rejection_reason": None,
+    }
     with patch.object(HuggingFaceLoader, "load", return_value=mock_model), \
+         patch("app.ingestion.utils.model_utils.detect_hf_repo_info", return_value=fake_hf_info), \
          patch("transformers.AutoImageProcessor.from_pretrained", return_value=MagicMock()):
         sample_img = torch.randn(2, 3, 224, 224)
         result = ingest_model(
@@ -144,7 +162,16 @@ def test_custom_text_domain_model_ingestion():
     """Test ingesting custom text NLP model selecting TextProcessor and HuggingFaceAdapter."""
     mock_model = MockTextModel(num_classes=3)
 
+    fake_hf_info = {
+        "is_model_repo": True,
+        "repo_type": "model",
+        "framework": "huggingface",
+        "domain": "text",
+        "files": ["config.json", "model.safetensors"],
+        "rejection_reason": None,
+    }
     with patch.object(HuggingFaceLoader, "load", return_value=mock_model), \
+         patch("app.ingestion.utils.model_utils.detect_hf_repo_info", return_value=fake_hf_info), \
          patch("transformers.AutoTokenizer.from_pretrained", return_value=MagicMock()):
         sample_tokens = torch.randn(2, 16)
         result = ingest_model(

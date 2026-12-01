@@ -23,7 +23,43 @@ import numpy as np
 
 from sklearn.base import BaseEstimator, ClassifierMixin
 
-from app.ingestion.exceptions import ErrorCategory, ModelLoadError, UnsafeModelError, classify_exception
+from app.ingestion.exceptions import (
+    ErrorCategory,
+    MissingDependencyError,
+    ModelLoadError,
+    UnsafeModelError,
+    classify_exception,
+)
+
+_MODULE_TO_PIP: Dict[str, str] = {
+    "imblearn": "imbalanced-learn",
+    "sklearn": "scikit-learn",
+    "cv2": "opencv-python",
+    "PIL": "pillow",
+    "skimage": "scikit-image",
+    "yaml": "pyyaml",
+    "lightgbm": "lightgbm",
+    "xgboost": "xgboost",
+    "catboost": "catboost",
+}
+
+
+def _is_joblib_or_compressed(path: Path) -> bool:
+    """Return True if file has a .joblib suffix or compressed stream magic bytes."""
+    if path.suffix.lower() == ".joblib":
+        return True
+    try:
+        with open(path, "rb") as f:
+            header = f.read(6)
+    except OSError:
+        return False
+    return (
+        header.startswith((b"\x78\x9c", b"\x78\x01", b"\x78\xda"))  # zlib
+        or header.startswith(b"\x1f\x8b")  # gzip
+        or header.startswith(b"BZh")  # bz2
+        or header.startswith(b"\xfd7zXZ\x00")  # xz
+        or header.startswith(b'\x04"M\x18')  # lz4
+    )
 from app.ingestion.loader.base_loader import BaseModelLoader, LoadResult
 from app.ingestion.utils.logger import log_ingestion_event
 
@@ -36,6 +72,7 @@ _ALLOWED_GLOBALS = {
     ("sklearn.ensemble._forest", "ExtraTreesClassifier"),
     # Supported pipeline & preprocessing steps
     ("sklearn.pipeline", "Pipeline"),
+    ("imblearn.pipeline", "Pipeline"),
     ("sklearn.compose._column_transformer", "ColumnTransformer"),
     ("sklearn.compose._column_transformer", "_RemainderColsList"),
     ("sklearn.preprocessing._data", "StandardScaler"),
@@ -54,6 +91,8 @@ _ALLOWED_GLOBALS = {
     ("numpy._core.multiarray", "scalar"),
     ("numpy", "ndarray"),
     ("numpy", "dtype"),
+    ("numpy", "float64"),
+    ("numpy", "int64"),
     ("joblib.numpy_pickle", "NumpyArrayWrapper"),
     ("joblib.numpy_pickle", "NDArrayWrapper"),
     ("joblib.numpy_pickle", "ZNDArrayWrapper"),
@@ -371,11 +410,19 @@ class SklearnLoader(BaseModelLoader):
         )
 
         try:
-            # Try joblib if available
             try:
                 import joblib
-                loaded_obj = joblib.load(str(path))
             except ImportError:
+                joblib = None  # type: ignore[assignment]
+
+            if joblib is not None:
+                loaded_obj = joblib.load(str(path))
+            elif _is_joblib_or_compressed(path):
+                raise MissingDependencyError(
+                    f"Missing required dependency 'joblib' to load '{path}'. Install with: pip install joblib",
+                    category=ErrorCategory.MISSING_DEPENDENCY,
+                )
+            else:
                 with open(path, "rb") as f:
                     loaded_obj = pickle.load(f)
 
@@ -390,8 +437,22 @@ class SklearnLoader(BaseModelLoader):
 
             return loaded_obj
 
-        except ModelLoadError:
+        except (ModelLoadError, MissingDependencyError):
             raise
+        except ModuleNotFoundError as mnf:
+            if classify_exception(mnf) == ErrorCategory.VERSION_MISMATCH:
+                return self._attempt_tree_reconstruction(path, mnf)
+            mod_name = getattr(mnf, "name", None) or ""
+            if not mod_name:
+                msg_str = str(mnf)
+                if "'" in msg_str:
+                    mod_name = msg_str.split("'")[1]
+            top_mod = mod_name.split(".")[0] if mod_name else "unknown"
+            pip_pkg = _MODULE_TO_PIP.get(top_mod, _MODULE_TO_PIP.get(mod_name, top_mod))
+            raise MissingDependencyError(
+                f"Missing required dependency '{top_mod}' while loading '{path}'. Install with: pip install {pip_pkg}",
+                category=ErrorCategory.MISSING_DEPENDENCY,
+            ) from mnf
         except Exception as e:
             if classify_exception(e) == ErrorCategory.VERSION_MISMATCH:
                 return self._attempt_tree_reconstruction(path, e)
@@ -399,6 +460,32 @@ class SklearnLoader(BaseModelLoader):
                 f"Failed to load scikit-learn model from {path}: {str(e)}",
                 category=classify_exception(e),
             ) from e
+
+    @staticmethod
+    def export_trusted_pipeline_to_onnx(
+        estimator: Any,
+        n_features: int,
+        output_path: Union[str, Path],
+    ) -> Optional[Path]:
+        """
+        Best-effort export of a trusted scikit-learn/imblearn pipeline into non-executable ONNX.
+        Returns the output Path on success, or None if skl2onnx/conversion is unavailable.
+        """
+        try:
+            from skl2onnx import convert_sklearn
+            from skl2onnx.common.data_types import FloatTensorType
+        except ImportError:
+            return None
+        try:
+            onx = convert_sklearn(
+                estimator,
+                initial_types=[("float_input", FloatTensorType([None, int(n_features)]))],
+            )
+            out_p = Path(output_path)
+            out_p.write_bytes(onx.SerializeToString())
+            return out_p
+        except Exception:
+            return None
 
     @staticmethod
     def _read_saved_sklearn_version(path: Path, loaded_obj: Any = None) -> Optional[str]:
@@ -445,8 +532,16 @@ class SklearnLoader(BaseModelLoader):
         saved_ver = self._read_saved_sklearn_version(path)
         try:
             loaded_obj = self._restricted_unpickle(path)
-        except UnsafeModelError:
+        except (UnsafeModelError, MissingDependencyError):
             raise
+        except ModuleNotFoundError as mnf:
+            mod_name = getattr(mnf, "name", None) or "unknown"
+            top_mod = mod_name.split(".")[0]
+            pip_pkg = _MODULE_TO_PIP.get(top_mod, _MODULE_TO_PIP.get(mod_name, top_mod))
+            raise MissingDependencyError(
+                f"Missing required dependency '{top_mod}' while reconstructing '{path}'. Install with: pip install {pip_pkg}",
+                category=ErrorCategory.MISSING_DEPENDENCY,
+            ) from mnf
         except Exception as rec_exc:
             raise ModelLoadError(
                 f"scikit-learn VERSION_MISMATCH (saved={saved_ver or 'unknown'}, installed={installed_ver}): {orig_exc}",

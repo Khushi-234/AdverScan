@@ -1,0 +1,145 @@
+Model ID | Architecture | Dataset | Model Loading | Dataset Ingestion | SHAP Initialization | SHAP Explanation | EmbeddingPGD | Other Attacks | Error Category | Fix Status | Peak RSS (MB)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+NouRed/fine-tuned-vit-cifar10 | ViTForImageClassification | uoft-cs/cifar10 | PASS | PASS | PASS | PASS | UNSUPPORTED | fgsm: PASS (ASR=100.0%) | - | FIXED | 1481.5
+bazyl/gtsrb-model | ViTForImageClassification | bazyl/GTSRB | PASS | PASS | PASS | PASS | UNSUPPORTED | fgsm: PASS (ASR=50.0%) | - | FIXED | 1494.3
+mrm8488/bert-tiny-finetuned-sms-spam-detection | BertForSequenceClassification | sms_spam | PASS | PASS | PASS | PASS | PASS (ASR=100.0%) | hotflip: PASS (ASR=0.0%) | - | FIXED | 1140.8
+VityaVitalich/bert-tiny-sst2 | BertForSequenceClassification | stanfordnlp/sst2 | PASS | PASS | PASS | PASS | PASS (ASR=100.0%) | hotflip: PASS (ASR=75.0%) | - | FIXED | 1125.4
+robingenz/huggingface-iris-inference-test | LogisticRegression | local:iris | PASS | PASS | PASS | PASS | UNSUPPORTED | tabular_blackbox: PASS (ASR=0.0%) | - | FIXED | 1104.2
+scikit-learn/cancer-prediction-trees | _ReconstructedTreePredictor | local:breast_cancer | PASS | PASS | PASS | PASS | UNSUPPORTED | tabular_blackbox: PASS (ASR=75.0%) | - | FIXED | 1104.7
+kkrit-tinna/credit-card-fraud-xgboost | Unknown | None | FAIL | N/A | N/A | N/A | UNSUPPORTED | - | VERSION_MISMATCH | UNRESOLVED | 978.1
+mjpsm/Skill-Level-XGB-v2 | XGBoost Gradient Boosted Trees | None | PASS | N/A | N/A | N/A | UNSUPPORTED | - | - | FIXED | 999.9
+keras-io/timeseries-classification-from-scratch | TFSMLayer | url:https://raw.githubusercontent.com/hfawaz/cd-diagram/master/FordA/FordA_TEST.tsv | PASS | PASS | PASS | FAIL | UNSUPPORTED | none: UNSUPPORTED (no compatible attacks) | InvalidArgumentError | UNRESOLVED | 1546.6
+keras-io/timeseries_transformer_classification | TFSMLayer | url:https://raw.githubusercontent.com/hfawaz/cd-diagram/master/FordA/FordA_TEST.tsv | PASS | PASS | PASS | FAIL | UNSUPPORTED | none: UNSUPPORTED (no compatible attacks) | InvalidArgumentError | UNRESOLVED | 1677.0
+
+=== MODEL 7: kkrit-tinna/credit-card-fraud-xgboost (stage=model_loading) ===
+Traceback (most recent call last):
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/ingestion/loader/sklearn_loader.py", line 419, in load
+    loaded_obj = joblib.load(str(path))
+                 ^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/joblib/numpy_pickle.py", line 749, in load
+    obj = _unpickle(
+          ^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/joblib/numpy_pickle.py", line 626, in _unpickle
+    obj = unpickler.load()
+          ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/pickle.py", line 1205, in load
+    dispatch[key[0]](self)
+  File "/usr/lib/python3.12/pickle.py", line 1530, in load_stack_global
+    self.append(self.find_class(module, name))
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/pickle.py", line 1574, in find_class
+    return _getattribute(sys.modules[module], name)[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/pickle.py", line 325, in _getattribute
+    raise AttributeError("Can't get attribute {!r} on {!r}"
+AttributeError: Can't get attribute '_RemainderColsList' on <module 'sklearn.compose._column_transformer' from '/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/sklearn/compose/_column_transformer.py'>
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/ingestion/pipeline.py", line 297, in ingest_model
+    raw_model = SklearnLoader().load(
+                ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/ingestion/loader/sklearn_loader.py", line 458, in load
+    return self._attempt_tree_reconstruction(path, e)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/ingestion/loader/sklearn_loader.py", line 561, in _attempt_tree_reconstruction
+    raise ModelLoadError(
+app.ingestion.exceptions.ModelLoadError: scikit-learn VERSION_MISMATCH for unsupported estimator 'ndarray' (saved=unknown, installed=1.9.0): Can't get attribute '_RemainderColsList' on <module 'sklearn.compose._column_transformer' from '/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/sklearn/compose/_column_transformer.py'>
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/bisag/.gemini/antigravity/brain/3fb27143-90a9-425e-8d2a-d4a99f67fd7e/scratch/run_cross_model_matrix.py", line 97, in run_one
+    ing = load_model_and_dataset(
+          ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/frontend/services/ingestion_service.py", line 616, in load_model_and_dataset
+    raise known_err
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/frontend/services/ingestion_service.py", line 596, in load_model_and_dataset
+    ingestion_res: IngestionResult = ingest_model(
+                                     ^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/ingestion/pipeline.py", line 367, in ingest_model
+    raise ModelLoadError(
+app.ingestion.exceptions.ModelLoadError: All candidate loaders failed for 'kkrit-tinna/credit-card-fraud-xgboost': scikit-learn VERSION_MISMATCH for unsupported estimator 'ndarray' (saved=unknown, installed=1.9.0): Can't get attribute '_RemainderColsList' on <module 'sklearn.compose._column_transformer' from '/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/sklearn/compose/_column_transformer.py'>
+
+=== MODEL 9: keras-io/timeseries-classification-from-scratch (stage=shap_explain) ===
+Traceback (most recent call last):
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/techniques/shap_explainer.py", line 385, in explain
+    k_exp = shap.KernelExplainer(flat_predict_fn, flat_bg)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/shap/explainers/_kernel.py", line 136, in __init__
+    model_null = match_model_to_data(self.model, self.data)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/shap/utils/_legacy.py", line 142, in match_model_to_data
+    out_val = model.f(data.data)
+              ^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/techniques/shap_explainer.py", line 377, in flat_predict_fn
+    return predict_fn(x_reshaped)
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/techniques/shap_explainer.py", line 272, in predict_fn
+    return predict_proba_np(model, x, output_mode=output_mode, batch_size=batch_size)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/utils/prediction.py", line 286, in predict_proba_np
+    raw_out = predict_batched(
+              ^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/utils/prediction.py", line 219, in predict_batched
+    out = unwrapped(chunk)
+          ^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/keras/src/utils/traceback_utils.py", line 122, in error_handler
+    raise e.with_traceback(filtered_tb) from None
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/tensorflow/python/eager/execute.py", line 59, in quick_execute
+    except TypeError as e:
+tensorflow.python.framework.errors_impl.InvalidArgumentError: Exception encountered when calling TFSMLayer.call().
+
+[1mGraph execution error:
+
+Detected at node StatefulPartitionedCall/model/conv1d/Conv1D defined at (most recent call last):
+<stack traces unavailable>
+output depth must be evenly divisible by number of groups: 64 vs 500
+	 [[{{node StatefulPartitionedCall/model/conv1d/Conv1D}}]] [Op:__inference_signature_wrapper_2387][0m
+
+Arguments received by TFSMLayer.call():
+  • inputs=tf.Tensor(shape=(1, 1, 500), dtype=float32)
+  • training=False
+  • kwargs=<class 'inspect._empty'>
+
+=== MODEL 10: keras-io/timeseries_transformer_classification (stage=shap_explain) ===
+Traceback (most recent call last):
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/techniques/shap_explainer.py", line 385, in explain
+    k_exp = shap.KernelExplainer(flat_predict_fn, flat_bg)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/shap/explainers/_kernel.py", line 136, in __init__
+    model_null = match_model_to_data(self.model, self.data)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/shap/utils/_legacy.py", line 142, in match_model_to_data
+    out_val = model.f(data.data)
+              ^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/techniques/shap_explainer.py", line 377, in flat_predict_fn
+    return predict_fn(x_reshaped)
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/techniques/shap_explainer.py", line 272, in predict_fn
+    return predict_proba_np(model, x, output_mode=output_mode, batch_size=batch_size)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/utils/prediction.py", line 286, in predict_proba_np
+    raw_out = predict_batched(
+              ^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/app/explainability/utils/prediction.py", line 219, in predict_batched
+    out = unwrapped(chunk)
+          ^^^^^^^^^^^^^^^^
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/keras/src/utils/traceback_utils.py", line 122, in error_handler
+    raise e.with_traceback(filtered_tb) from None
+  File "/home/bisag/Downloads/M.Tech_Project_Juhi/AdverScan/AdverScan/.venv/lib/python3.12/site-packages/tensorflow/python/eager/execute.py", line 59, in quick_execute
+    except TypeError as e:
+tensorflow.python.framework.errors_impl.InvalidArgumentError: Exception encountered when calling TFSMLayer.call().
+
+[1mGraph execution error:
+
+Detected at node StatefulPartitionedCall/model/multi_head_attention/value/einsum/Einsum defined at (most recent call last):
+<stack traces unavailable>
+Expected dimension 500 at axis 0 of the input shaped [1,4,256] but got dimension 1
+	 [[{{node StatefulPartitionedCall/model/multi_head_attention/value/einsum/Einsum}}]] [Op:__inference_signature_wrapper_6087][0m
+
+Arguments received by TFSMLayer.call():
+  • inputs=tf.Tensor(shape=(1, 1, 500), dtype=float32)
+  • training=False
+  • kwargs=<class 'inspect._empty'>

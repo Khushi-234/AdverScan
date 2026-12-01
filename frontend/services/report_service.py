@@ -169,11 +169,13 @@ def generate_security_report(
     v_res = vulnerability_result or attack_result.get("vulnerability_assessment")
 
     if v_res and isinstance(v_res, dict):
-        vuln_score = float(v_res.get("vulnerability_score", 0.0))
-        risk_lvl = str(v_res.get("risk_level", "LOW")).upper()
-        sub_scores = dict(v_res.get("sub_scores", {}))
+        raw_vuln_score = v_res.get("vulnerability_score")
+        vuln_score = float(raw_vuln_score) if raw_vuln_score is not None else None
+        risk_lvl = str(v_res.get("risk_level") or "LOW").upper()
+        sub_scores = dict(v_res.get("sub_scores") or {})
         if "stealth_score" not in sub_scores:
-            sub_scores["stealth_score"] = float(v_res.get("stealth_score", 0.0))
+            raw_stealth = v_res.get("stealth_score")
+            sub_scores["stealth_score"] = float(raw_stealth) if raw_stealth is not None else 0.0
         assess_dict = v_res.get("assessment", {})
         if assess_dict and isinstance(assess_dict, dict) and "attack_success_rate" in assess_dict:
             asr_val = assess_dict["attack_success_rate"]

@@ -581,16 +581,17 @@ def detect_model_domain(
             if target in MODEL_PRESETS:
                 return MODEL_PRESETS[target].get("data_domain", "unknown")
 
-    # 2. Check processor / tokenizer name
+    # 2. Check processor / tokenizer name (leaf segment, whole-token matching)
     if processor_name and isinstance(processor_name, str):
-        proc_lower = processor_name.lower().replace("_", "-")
-        if any(k in proc_lower for k in ("tabular", "tab-processor", "tabular-processor", "tabpfn")):
+        proc_leaf = processor_name.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower().replace("_", "-")
+        proc_tokens = {t for t in re.split(r"[^a-z0-9]+", proc_leaf) if t}
+        if proc_tokens & {"tabular", "tabpfn"} or any(k in proc_leaf for k in ("tab-processor", "tabular-processor")):
             return "tabular"
-        if any(k in proc_lower for k in ("timeseries", "time-series", "ts-processor")):
+        if proc_tokens & {"timeseries"} or "time-series" in proc_leaf or "ts-processor" in proc_leaf:
             return "time-series"
-        if any(k in proc_lower for k in ("tokenizer", "bert", "roberta", "gpt", "t5", "bart", "text")):
+        if proc_tokens & {"tokenizer", "bert", "roberta", "gpt", "t5", "bart", "text"}:
             return "text"
-        if any(k in proc_lower for k in ("image", "vision", "vit", "resnet", "feature-extractor")):
+        if proc_tokens & {"image", "vision", "vit", "resnet", "convnext"} or "feature-extractor" in proc_leaf:
             return "image"
 
     # 3. Check sample input
@@ -701,16 +702,7 @@ def detect_model_domain(
             "credit", "fraud", "census", "adult", "churn", "housing", "titanic"
         )
 
-        # Fast local name keyword matching first
-        if any(k in name_lower for k in tabular_keywords):
-            return "tabular"
-        if any(k in name_lower for k in ts_keywords):
-            return "time-series"
-        if any(k in name_lower for k in text_keywords) or re.search(r"(^|[^a-z])(ner|qa|text)([^a-z]|$)", name_lower):
-            return "text"
-        if any(k in name_lower for k in vision_keywords):
-            return "image"
-
+        # Evidence from local/HF config and files must outrank name-keyword heuristics
         try:
             from transformers import AutoConfig
             cfg = AutoConfig.from_pretrained(model_or_path, local_files_only=True)
@@ -773,6 +765,18 @@ def detect_model_domain(
                 pass
         except Exception:
             pass
+
+        # Fallback: whole-token matching on leaf model/file name only (never repo owner/namespace)
+        leaf_lower = model_or_path.strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower().replace("_", "-")
+        leaf_tokens = {t for t in re.split(r"[^a-z0-9]+", leaf_lower) if t}
+        if leaf_tokens & set(tabular_keywords):
+            return "tabular"
+        if leaf_tokens & set(ts_keywords) or "time-series" in leaf_lower:
+            return "time-series"
+        if leaf_tokens & (set(text_keywords) | {"ner", "qa", "text"}):
+            return "text"
+        if leaf_tokens & set(vision_keywords):
+            return "image"
 
     return "unknown"
 

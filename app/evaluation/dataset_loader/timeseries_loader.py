@@ -2,10 +2,13 @@
 Dataset loader for time-series and sequential data.
 """
 
-from typing import Any, Generator, List, Tuple, Union , Optional
+import logging
+from typing import Any, Dict, Generator, List, Tuple, Union, Optional
 import torch
 
 from app.evaluation.dataset_loader.base_dataset_loader import BaseDatasetLoader
+
+logger = logging.getLogger(__name__)
 
 
 class TimeSeriesDatasetLoader(BaseDatasetLoader):
@@ -41,7 +44,7 @@ class TimeSeriesDatasetLoader(BaseDatasetLoader):
                 from app.evaluation.dataset_loader.factory import resolve_dataset_file
                 resolved_p = resolve_dataset_file(
                     str(inputs),
-                    [".pt", ".pth", ".npz", ".npy", ".csv", ".tsv", ".parquet"],
+                    [".pt", ".pth", ".npz", ".npy", ".csv", ".tsv", ".txt", ".parquet"],
                 )
 
             if not resolved_p or not Path(resolved_p).is_file():
@@ -79,33 +82,79 @@ class TimeSeriesDatasetLoader(BaseDatasetLoader):
                             targets = npz[k]
                             break
 
-            elif suffix in (".csv", ".tsv", ".parquet"):
+            elif suffix in (".csv", ".tsv", ".txt", ".parquet"):
+                import numpy as np
                 import pandas as pd
-                if suffix == ".parquet":
-                    df = pd.read_parquet(file_path)
-                else:
-                    df = pd.read_csv(file_path, sep="\t" if suffix == ".tsv" else ",")
 
-                if df.empty:
-                    raise ValueError(f"Time-series dataset file '{file_path}' is empty.")
+                ucr_handled = False
+                if suffix in (".tsv", ".txt"):
+                    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                        first_line = ""
+                        for raw_line in f:
+                            if raw_line.strip():
+                                first_line = raw_line.strip()
+                                break
+                    sep = "\t" if (suffix == ".tsv" or "\t" in first_line) else r"\s+"
+                    first_tokens = first_line.split("\t") if sep == "\t" else first_line.split()
+                    is_numeric_first_row = False
+                    if len(first_tokens) >= 2:
+                        try:
+                            [float(tok) for tok in first_tokens]
+                            is_numeric_first_row = True
+                        except ValueError:
+                            is_numeric_first_row = False
 
-                target_candidates = [target_column] if target_column else []
-                target_candidates.extend(["target", "label", "class", "y"])
-                found_target = None
-                for c in target_candidates:
-                    if c and c in df.columns:
-                        found_target = c
-                        break
+                    if is_numeric_first_row:
+                        df_raw = pd.read_csv(file_path, sep=sep, header=None)
+                        if not df_raw.empty and df_raw.shape[1] >= 2 and df_raw.shape[1] == df_raw.select_dtypes(include=["number"]).shape[1]:
+                            col0 = df_raw.iloc[:, 0].to_numpy(dtype=float)
+                            unique_col0 = sorted(set(col0.tolist()))
+                            if (
+                                np.all(np.isfinite(col0))
+                                and np.all(col0 == np.floor(col0))
+                                and len(unique_col0) <= max(20, int(0.1 * len(df_raw)))
+                            ):
+                                label_map: Dict[float, int] = {v: idx for idx, v in enumerate(unique_col0)}
+                                if targets is None:
+                                    targets = np.array([label_map[v] for v in col0.tolist()], dtype=np.int64)
+                                inputs = df_raw.iloc[:, 1:].to_numpy(dtype=np.float32)
+                                self.label_mapping = label_map
+                                logger.info(
+                                    "Detected headerless UCR %s '%s': mapped labels %s",
+                                    suffix,
+                                    file_path.name,
+                                    label_map,
+                                )
+                                ucr_handled = True
 
-                if found_target and targets is None:
-                    targets = df[found_target].values
-                    inputs = df.drop(columns=[found_target]).values
-                else:
-                    inputs = df.select_dtypes(include=["number"]).values
+                if not ucr_handled:
+                    if suffix == ".parquet":
+                        df = pd.read_parquet(file_path)
+                    elif suffix == ".txt":
+                        df = pd.read_csv(file_path, sep=r"\s+")
+                    else:
+                        df = pd.read_csv(file_path, sep="\t" if suffix == ".tsv" else ",")
+
+                    if df.empty:
+                        raise ValueError(f"Time-series dataset file '{file_path}' is empty.")
+
+                    target_candidates = [target_column] if target_column else []
+                    target_candidates.extend(["target", "label", "class", "y"])
+                    found_target = None
+                    for c in target_candidates:
+                        if c and c in df.columns:
+                            found_target = c
+                            break
+
+                    if found_target and targets is None:
+                        targets = df[found_target].values
+                        inputs = df.drop(columns=[found_target]).values
+                    else:
+                        inputs = df.select_dtypes(include=["number"]).values
             else:
                 raise ValueError(
                     f"Unsupported time-series file format '{suffix}'. "
-                    f"Supported formats: .pt, .pth, .npz, .npy, .csv, .tsv, .parquet"
+                    f"Supported formats: .pt, .pth, .npz, .npy, .csv, .tsv, .txt, .parquet"
                 )
 
         if not isinstance(inputs, torch.Tensor):
