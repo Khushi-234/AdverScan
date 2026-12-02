@@ -880,7 +880,9 @@ def load_model_and_dataset(
                 # Verify dataset compatibility with the model's prediction interface
                 try:
                     sample_probe = _slice_sample_probe(test_inputs, 1)
+                    t_probe0 = time.perf_counter()
                     _ = adapter.predict(sample_probe)
+                    single_pass_time_s = time.perf_counter() - t_probe0
                 except Exception as compat_exc:
                     raise DatasetFormatError(
                         f"Loaded dataset is incompatible with model prediction interface: {compat_exc}"
@@ -1026,6 +1028,7 @@ def load_model_and_dataset(
         "preprocessing_summary": prep_summary,
         "gradient_access": gradient_access,
         "supports_gradients": supports_gradients,
+        "single_pass_time_s": locals().get("single_pass_time_s"),
     }
 
     metadata_dict = {

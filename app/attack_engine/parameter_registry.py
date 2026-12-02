@@ -235,6 +235,8 @@ RUNTIME_CONTEXT_KEYS: Set[str] = {
     "perturbation_stats",
     "weighted_distance",
     "success_rate",
+    "early_stop",
+    "attack_preset",
 }
 
 
@@ -2146,15 +2148,96 @@ def prepare_attack_config(
     return config
 
 
+ATTACK_PRESETS: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "fast": {
+        # Image
+        "pgd": {"num_steps": 10, "early_stop": True},
+        "cw": {"max_iterations": 5, "binary_search_steps": 1, "early_stop": True},
+        "deepfool": {"max_iter": 12, "early_stop": True},
+        "fab": {"n_iter": 25, "n_restarts": 1, "early_stop": True},
+        # Tabular
+        "cap_pgd": {"num_steps": 3, "early_stop": True},
+        "lowprofool": {"num_steps": 5, "early_stop": True},
+        "tabular_cw": {"max_iterations": 12, "early_stop": True},
+        "vae_attack": {"num_steps": 5, "early_stop": True},
+        "tabular_blackbox": {"max_iter": 10, "early_stop": True},
+        # Time-Series
+        "time_series_pgd": {"num_steps": 3, "early_stop": True},
+        "smooth_pgd": {"num_steps": 3, "early_stop": True},
+        "wavelet_attack": {"num_steps": 3, "early_stop": True},
+        "soft_dtw_attack": {"num_steps": 3, "early_stop": True},
+        "jsma": {"max_iter": 5, "early_stop": True},
+        # Text
+        "embedding_pgd": {"num_steps": 3, "early_stop": True},
+        "universal_trigger": {"num_iterations": 2, "early_stop": True},
+    },
+    "standard": {
+        # Exact existing defaults — numerically identical
+    },
+    "thorough": {
+        # Image
+        "pgd": {"num_steps": 80, "early_stop": False},
+        "cw": {"max_iterations": 40, "binary_search_steps": 2, "early_stop": False},
+        "deepfool": {"max_iter": 100, "early_stop": False},
+        "fab": {"n_iter": 200, "n_restarts": 2, "early_stop": False},
+        # Tabular
+        "cap_pgd": {"num_steps": 25, "early_stop": False},
+        "lowprofool": {"num_steps": 40, "early_stop": False},
+        "tabular_cw": {"max_iterations": 100, "early_stop": False},
+        "vae_attack": {"num_steps": 40, "early_stop": False},
+        "tabular_blackbox": {"max_iter": 80, "early_stop": False},
+        # Time-Series
+        "time_series_pgd": {"num_steps": 25, "early_stop": False},
+        "smooth_pgd": {"num_steps": 25, "early_stop": False},
+        "wavelet_attack": {"num_steps": 25, "early_stop": False},
+        "soft_dtw_attack": {"num_steps": 25, "early_stop": False},
+        "jsma": {"max_iter": 40, "early_stop": False},
+        # Text
+        "embedding_pgd": {"num_steps": 25, "early_stop": False},
+        "universal_trigger": {"num_iterations": 15, "early_stop": False},
+    },
+}
+
+
+def get_attack_preset_params(
+    domain: str,
+    attack_name: str,
+    preset: str = "standard",
+) -> Dict[str, Any]:
+    """
+    Return validated attack parameters for the given (domain, attack_name, preset).
+    'standard' preserves the exact existing registry defaults with early_stop=False.
+    """
+    norm_preset = str(preset or "standard").strip().lower()
+    if norm_preset not in ATTACK_PRESETS:
+        norm_preset = "standard"
+    try:
+        norm_domain = normalize_domain(domain)
+        canon_atk = normalize_attack_name(norm_domain, attack_name)
+        specs = get_attack_param_specs(norm_domain, canon_atk)
+        base_defaults = {s.name: s.default for s in specs if s.default is not None}
+    except AttackConfigurationError:
+        canon_atk = str(attack_name or "").strip().lower()
+        base_defaults = {}
+
+    base_defaults["early_stop"] = norm_preset == "fast"
+    overrides = ATTACK_PRESETS[norm_preset].get(canon_atk, {})
+    merged = {**base_defaults, **overrides}
+    merged["attack_preset"] = norm_preset
+    return merged
+
+
 __all__ = [
     "ParameterSpec",
     "SUPPORTED_DOMAINS",
     "RUNTIME_CONTEXT_KEYS",
+    "ATTACK_PRESETS",
     "normalize_domain",
     "normalize_attack_name",
     "get_supported_attacks",
     "get_attack_param_specs",
     "get_attack_param_specs_dict",
+    "get_attack_preset_params",
     "validate_attack_params",
     "prepare_attack_config",
 ]

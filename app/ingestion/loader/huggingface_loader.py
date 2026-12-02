@@ -266,13 +266,14 @@ class HuggingFaceLoader(BaseModelLoader):
             kwargs.pop("unsafe_allow_pickle", None)
             trust_remote_code = bool(trust_remote_code or kwargs.pop("allow_remote_code", False))
 
-            # 1. Download/read config.json to perform config patching and task verification
+            # 1. Reuse config.json already fetched during detect_hf_repo_info when available
             model_config = None
-            cfg_dict = {}
+            cfg_dict = dict(hf_info.get("config") or {})
             try:
-                config_path = hf_hub_download(model_id, "config.json")
-                with open(config_path, "r", encoding="utf-8") as f:
-                    cfg_dict = json.load(f)
+                if not cfg_dict:
+                    config_path = hf_hub_download(model_id, "config.json")
+                    with open(config_path, "r", encoding="utf-8") as f:
+                        cfg_dict = json.load(f)
 
                 try:
                     cfg_dict = patch_hf_config(cfg_dict)
@@ -286,9 +287,12 @@ class HuggingFaceLoader(BaseModelLoader):
                     model_config = ViTConfig.from_dict(cfg_dict)
                 else:
                     try:
-                        model_config = AutoConfig.from_pretrained(model_id)
+                        model_config = AutoConfig.from_pretrained(model_id, local_files_only=bool(hf_info.get("snapshot_hash")))
                     except Exception:
-                        model_config = PretrainedConfig.from_dict(cfg_dict)
+                        try:
+                            model_config = AutoConfig.from_pretrained(model_id)
+                        except Exception:
+                            model_config = PretrainedConfig.from_dict(cfg_dict)
             except ModelLoadError:
                 raise
             except Exception:
@@ -296,6 +300,16 @@ class HuggingFaceLoader(BaseModelLoader):
                     model_config = AutoConfig.from_pretrained(model_id)
                 except Exception:
                     model_config = None
+
+            # Use local HF cache without extra metadata calls when snapshot hash was resolved in this session
+            # and all required snapshot files are already cached locally.
+            if hf_info.get("snapshot_hash") and "local_files_only" not in kwargs:
+                try:
+                    from huggingface_hub import snapshot_download as _snap_dl
+                    _snap_dl(model_id, revision=hf_info["snapshot_hash"], local_files_only=True)
+                    kwargs["local_files_only"] = True
+                except Exception:
+                    pass
 
             # Detect and reject forecasting/regression tasks for time-series models
             clean_task = str(task_type).lower().strip() if task_type else ""

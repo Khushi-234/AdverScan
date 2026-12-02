@@ -142,7 +142,8 @@ def detect_model_source(model_or_path: Any) -> str:
     return "local"
 
 
-_HF_REPO_INFO_CACHE: Dict[str, Dict[str, Any]] = {}
+_HF_REPO_INFO_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_HF_REPO_CACHE_TTL_S = 600.0
 
 
 def _parse_yaml_frontmatter(text: str) -> Dict[str, Any]:
@@ -187,21 +188,32 @@ def clear_hf_repo_cache(repo_id: Optional[str] = None) -> None:
     if repo_id is None:
         _HF_REPO_INFO_CACHE.clear()
     else:
-        _HF_REPO_INFO_CACHE.pop(str(repo_id).strip(), None)
+        clean = str(repo_id).strip()
+        for k in [k for k in _HF_REPO_INFO_CACHE if k[0] == clean]:
+            _HF_REPO_INFO_CACHE.pop(k, None)
 
 
-def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, Any]:
+def detect_hf_repo_info(
+    repo_id: str,
+    force_refresh: bool = False,
+    revision: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Inspect a Hugging Face repository's files, README.md/model card YAML metadata,
     tags, and config.json.
     Distinguishes model repositories from dataset, source-only, or incomplete repositories.
-    Uses caching to avoid repeated API calls.
+    Uses 10-minute TTL caching keyed by (repo_id, revision) to avoid repeated API calls.
     """
+    import time as _time
+
     clean_id = repo_id.strip()
+    rev_key = str(revision or "main")
+    cache_key = (clean_id, rev_key)
     if force_refresh:
-        _HF_REPO_INFO_CACHE.pop(clean_id, None)
-    if clean_id in _HF_REPO_INFO_CACHE:
-        return _HF_REPO_INFO_CACHE[clean_id]
+        _HF_REPO_INFO_CACHE.pop(cache_key, None)
+    cached = _HF_REPO_INFO_CACHE.get(cache_key)
+    if cached is not None and (_time.monotonic() - cached.get("_cached_at", 0.0)) < _HF_REPO_CACHE_TTL_S:
+        return cached
 
     res: Dict[str, Any] = {
         "framework": "unknown",
@@ -215,6 +227,8 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
         "repo_type": "unknown",
         "rejection_reason": None,
         "error": None,
+        "snapshot_hash": None,
+        "config": {},
     }
 
     try:
@@ -230,11 +244,11 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
 
         api = HfApi()
 
-        # 1. Fetch file list (with one unauthenticated retry on 401)
+        # 1. Fetch model_info ONCE (includes siblings/files, sha, library_name, pipeline_tag, tags, card_data)
         files: List[str] = []
+        info = None
         try:
-            files = api.list_repo_files(clean_id)
-            res["files"] = files
+            info = api.model_info(clean_id, revision=revision)
         except Exception as exc:
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
             err_lower = str(exc).lower()
@@ -242,8 +256,7 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
             if is_401:
                 try:
                     no_tok_api = HfApi(token=False)
-                    files = no_tok_api.list_repo_files(clean_id, token=False)
-                    res["files"] = files
+                    info = no_tok_api.model_info(clean_id, revision=revision, token=False)
                     api = no_tok_api
                     exc = None
                 except Exception as retry_exc:
@@ -269,11 +282,23 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
                     res["repo_type"] = "error"
                 return res
 
-        # 2. Fetch model metadata / card data
+        snapshot_hash = getattr(info, "sha", None) if info is not None else None
+        res["snapshot_hash"] = snapshot_hash
+
+        siblings = getattr(info, "siblings", None) if info is not None else None
+        if siblings is not None:
+            files = [s.rfilename for s in siblings if getattr(s, "rfilename", None)]
+        else:
+            try:
+                files = api.list_repo_files(clean_id, revision=revision)
+            except Exception:
+                files = []
+        res["files"] = files
+
+        # 2. Extract model metadata / card data from the single model_info response
         tags: List[str] = []
         card_data: Dict[str, Any] = {}
-        try:
-            info = api.model_info(clean_id)
+        if info is not None:
             res["library_name"] = getattr(info, "library_name", None)
             res["pipeline_tag"] = getattr(info, "pipeline_tag", None)
             tags = [t.lower() for t in (getattr(info, "tags", []) or [])]
@@ -282,25 +307,35 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
                 card_data = raw_card
             elif hasattr(raw_card, "to_dict"):
                 card_data = raw_card.to_dict() or {}
-        except Exception:
-            info = None
 
-        # Inspect README.md YAML frontmatter if metadata is missing
+        def _fetch_small_file(fname: str) -> Optional[str]:
+            dl_kwargs: Dict[str, Any] = {}
+            if snapshot_hash:
+                dl_kwargs["revision"] = snapshot_hash
+            elif revision:
+                dl_kwargs["revision"] = revision
+            try:
+                return hf_hub_download(clean_id, fname, local_files_only=True, **dl_kwargs)
+            except Exception:
+                return hf_hub_download(clean_id, fname, **dl_kwargs)
+
+        # Inspect README.md YAML frontmatter only if metadata is missing
         yaml_meta: Dict[str, Any] = {}
-        if any(f.lower() == "readme.md" for f in files):
+        if (not res["library_name"] or not res["pipeline_tag"]) and any(f.lower() == "readme.md" for f in files):
             try:
                 readme_name = next(f for f in files if f.lower() == "readme.md")
-                readme_path = hf_hub_download(clean_id, readme_name)
-                with open(readme_path, "r", encoding="utf-8", errors="ignore") as f:
-                    yaml_meta = _parse_yaml_frontmatter(f.read(8192))
-                if not res["library_name"] and yaml_meta.get("library_name"):
-                    res["library_name"] = str(yaml_meta["library_name"])
-                if not res["pipeline_tag"] and yaml_meta.get("pipeline_tag"):
-                    res["pipeline_tag"] = str(yaml_meta["pipeline_tag"])
-                if isinstance(yaml_meta.get("tags"), list):
-                    for t in yaml_meta["tags"]:
-                        if str(t).lower() not in tags:
-                            tags.append(str(t).lower())
+                readme_path = _fetch_small_file(readme_name)
+                if readme_path:
+                    with open(readme_path, "r", encoding="utf-8", errors="ignore") as f:
+                        yaml_meta = _parse_yaml_frontmatter(f.read(8192))
+                    if not res["library_name"] and yaml_meta.get("library_name"):
+                        res["library_name"] = str(yaml_meta["library_name"])
+                    if not res["pipeline_tag"] and yaml_meta.get("pipeline_tag"):
+                        res["pipeline_tag"] = str(yaml_meta["pipeline_tag"])
+                    if isinstance(yaml_meta.get("tags"), list):
+                        for t in yaml_meta["tags"]:
+                            if str(t).lower() not in tags:
+                                tags.append(str(t).lower())
             except Exception:
                 pass
 
@@ -308,13 +343,15 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
         cfg_data: Dict[str, Any] = {}
         if "config.json" in files:
             try:
-                cfg_path = hf_hub_download(clean_id, "config.json")
-                with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
-                    loaded_cfg = json.load(f)
-                if isinstance(loaded_cfg, dict):
-                    cfg_data = loaded_cfg
-                    if not res["pipeline_tag"] and cfg_data.get("pipeline_tag"):
-                        res["pipeline_tag"] = str(cfg_data["pipeline_tag"])
+                cfg_path = _fetch_small_file("config.json")
+                if cfg_path:
+                    with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+                        loaded_cfg = json.load(f)
+                    if isinstance(loaded_cfg, dict):
+                        cfg_data = loaded_cfg
+                        res["config"] = cfg_data
+                        if not res["pipeline_tag"] and cfg_data.get("pipeline_tag"):
+                            res["pipeline_tag"] = str(cfg_data["pipeline_tag"])
             except Exception:
                 pass
 
@@ -322,11 +359,12 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
         metadata_dict: Dict[str, Any] = {}
         if "metadata.json" in files:
             try:
-                meta_path = hf_hub_download(clean_id, "metadata.json")
-                with open(meta_path, "r", encoding="utf-8", errors="ignore") as f:
-                    loaded_meta = json.load(f)
-                if isinstance(loaded_meta, dict):
-                    metadata_dict = loaded_meta
+                meta_path = _fetch_small_file("metadata.json")
+                if meta_path:
+                    with open(meta_path, "r", encoding="utf-8", errors="ignore") as f:
+                        loaded_meta = json.load(f)
+                    if isinstance(loaded_meta, dict):
+                        metadata_dict = loaded_meta
             except Exception:
                 pass
 
@@ -401,7 +439,8 @@ def detect_hf_repo_info(repo_id: str, force_refresh: bool = False) -> Dict[str, 
         res["error"] = str(exc)
 
     if res.get("error") is None and res.get("files"):
-        _HF_REPO_INFO_CACHE[clean_id] = res
+        res["_cached_at"] = _time.monotonic()
+        _HF_REPO_INFO_CACHE[cache_key] = res
     return res
 
 

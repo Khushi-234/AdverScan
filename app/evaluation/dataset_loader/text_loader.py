@@ -61,7 +61,9 @@ class HFTextDatasetLoader(BaseDatasetLoader):
                     rows = list(itertools.islice(iter(stream_ds), limit_n))
                     if rows:
                         return _HFDataset.from_list(rows)
-                except Exception:
+                except Exception as stream_exc:
+                    if any(tok in str(stream_exc).lower() for tok in ("unknown split", "bad split", "split")):
+                        raise stream_exc
                     pass
             if isinstance(target, (tuple, list)):
                 return load_dataset(target[0], target[1], split=split)
@@ -122,7 +124,18 @@ class HFTextDatasetLoader(BaseDatasetLoader):
         if tokenizer_name:
             try:
                 from transformers import AutoTokenizer
-                self._tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+                from app.ingestion.utils.model_utils import _HF_REPO_INFO_CACHE
+                has_snap = any(
+                    k[0] == str(tokenizer_name).strip() and v.get("snapshot_hash")
+                    for k, v in _HF_REPO_INFO_CACHE.items()
+                )
+                if has_snap:
+                    try:
+                        self._tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, local_files_only=True)
+                    except Exception:
+                        self._tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+                else:
+                    self._tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
             except Exception as e:
                 raise RuntimeError(
                     f"Failed to load AutoTokenizer for '{tokenizer_name}': {e}"

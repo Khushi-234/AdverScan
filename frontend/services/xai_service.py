@@ -6,7 +6,11 @@ Coordinates backend XAIExplainer with multi-modal inputs and failure diagnostics
 from typing import Any, Dict, List, Optional, Union
 import numpy as np
 
-from app.explainability.config import XAIConfig
+from app.explainability.config import (
+    AUTO_FAST_PARAM_THRESHOLD_MILLIONS,
+    XAIConfig,
+    resolve_xai_mode_for_model,
+)
 from app.explainability.explainer import XAIExplainer
 from app.explainability.explanation_result import ExplanationResult
 from app.explainability.aggregate import aggregate_explanations
@@ -68,10 +72,11 @@ def explain_assessment(
     vulnerability_result: Optional[Dict[str, Any]] = None,
     domain: str = "image",
     technique: Optional[str] = None,
-    mode: str = "standard",
+    mode: Optional[str] = "auto",
     budget: Optional[int] = None,
     target_class: Optional[int] = None,
     sample_index: Optional[int] = None,
+    auto_fast_threshold_millions: float = AUTO_FAST_PARAM_THRESHOLD_MILLIONS,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -120,10 +125,15 @@ def explain_assessment(
         }
 
     resolved_technique = technique or get_suggested_xai_technique(domain=clean_domain, model=model)
+    effective_mode, params_millions, auto_fast_applied = resolve_xai_mode_for_model(
+        model=model,
+        requested_mode=mode,
+        threshold_millions=auto_fast_threshold_millions,
+    )
 
     try:
         xai_cfg = XAIConfig(
-            mode=mode if mode in ("fast", "standard", "thorough") else "standard",
+            mode=effective_mode,
             technique=resolved_technique,
             budget=budget or 100,
         )
@@ -518,6 +528,10 @@ def explain_assessment(
                 "status": batch_status,
                 "executed": batch_executed,
                 "technique": first_exp.technique,
+                "xai_mode": effective_mode,
+                "auto_fast_applied": auto_fast_applied,
+                "model_parameters_millions": round(params_millions, 2) if params_millions is not None else None,
+                "auto_fast_threshold_millions": float(auto_fast_threshold_millions),
                 "target_class": first_tgt_class,
                 "clean_prediction": c_pred,
                 "adversarial_prediction": a_pred,

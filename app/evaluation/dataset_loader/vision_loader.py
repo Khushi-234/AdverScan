@@ -71,7 +71,9 @@ class HFVisionDatasetLoader(BaseDatasetLoader):
                         return Dataset.from_list(rows)
                 except TypeError:
                     pass
-                except Exception:
+                except Exception as stream_exc:
+                    if any(tok in str(stream_exc).lower() for tok in ("unknown split", "bad split", "split")):
+                        raise stream_exc
                     pass
             return _load_ds(resolved_name, split=target_split)
 
@@ -124,8 +126,19 @@ class HFVisionDatasetLoader(BaseDatasetLoader):
 
         self._processor = None
         if processor_name:
+            from app.ingestion.utils.model_utils import _HF_REPO_INFO_CACHE
+            has_snap = any(
+                k[0] == str(processor_name).strip() and v.get("snapshot_hash")
+                for k, v in _HF_REPO_INFO_CACHE.items()
+            )
             try:
-                self._processor = AutoImageProcessor.from_pretrained(processor_name)
+                if has_snap:
+                    try:
+                        self._processor = AutoImageProcessor.from_pretrained(processor_name, local_files_only=True)
+                    except Exception:
+                        self._processor = AutoImageProcessor.from_pretrained(processor_name)
+                else:
+                    self._processor = AutoImageProcessor.from_pretrained(processor_name)
             except Exception:
                 try:
                     from transformers import ViTImageProcessor

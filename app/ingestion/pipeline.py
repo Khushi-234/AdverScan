@@ -278,6 +278,7 @@ def ingest_model(
             if hf_info.get("files"):
                 candidates = ModelArtifactDetector.rank_candidates(
                     files=hf_info.get("files", []),
+                    config_dict=hf_info.get("config"),
                     hf_info=hf_info,
                 )
 

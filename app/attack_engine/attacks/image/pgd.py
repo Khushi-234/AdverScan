@@ -103,6 +103,7 @@ class PGD(BaseAttack):
 
         random_start = bool(params.get("random_start", True))
         targeted = bool(params.get("targeted", False))
+        early_stop = bool(params.get("early_stop", False))
         target_label = params.get("target_label", params.get("target", None))
         norm = str(params.get("norm", "Linf"))
 
@@ -164,6 +165,14 @@ class PGD(BaseAttack):
                 # Forward pass
                 outputs = self.raw_model(x_adv)
                 logits = outputs.logits if hasattr(outputs, "logits") else outputs
+                if early_stop:
+                    preds = logits.detach().argmax(dim=-1)
+                    if targeted:
+                        if bool((preds == loss_labels).all()):
+                            break
+                    else:
+                        if bool((preds != labels).all()):
+                            break
                 loss = loss_fn(logits, loss_labels)
 
                 # Compute gradient w.r.t x_adv

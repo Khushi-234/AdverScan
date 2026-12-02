@@ -104,6 +104,26 @@ class ModelArtifactDetector:
     CALIBRATION_FILENAMES = {
         "calibrator.json", "calibration.json", "platt.json", "isotonic.json"
     }
+    NON_WEIGHT_FILENAMES = {
+        "training_args.bin", "trainer_state.json", "all_results.json",
+        "eval_results.json", "train_results.json", "special_tokens_map.json",
+        "added_tokens.json", "merges.txt", "vocab.txt", "spiece.model",
+        "sentencepiece.bpe.model",
+    }
+    NON_WEIGHT_PREFIXES = (
+        "optimizer.", "scheduler.", "rng_state", "training_args",
+        "trainer_state", "scaler.",
+    )
+
+    @classmethod
+    def is_non_weight_artifact(cls, file_path: str) -> bool:
+        """Return True for trainer/optimizer/tokenizer metadata files that must never be loaded as models."""
+        fname = Path(str(file_path).replace("\\", "/")).name.lower()
+        if fname in cls.NON_WEIGHT_FILENAMES:
+            return True
+        if any(fname.startswith(p) for p in cls.NON_WEIGHT_PREFIXES):
+            return True
+        return False
     DATASET_EXTENSIONS = {
         ".csv", ".tsv", ".parquet", ".arrow", ".feather", ".jsonl", ".sqlite", ".db"
     }
@@ -157,8 +177,13 @@ class ModelArtifactDetector:
             lower = f.lower()
             fname = Path(lower).name
 
-            # Skip auxiliary metadata / preprocessing / dataset files
-            if fname in cls.METADATA_FILENAMES or fname in cls.PREPROCESSING_FILENAMES or fname in cls.CALIBRATION_FILENAMES:
+            # Skip auxiliary metadata / preprocessing / trainer state files
+            if (
+                fname in cls.METADATA_FILENAMES
+                or fname in cls.PREPROCESSING_FILENAMES
+                or fname in cls.CALIBRATION_FILENAMES
+                or cls.is_non_weight_artifact(f)
+            ):
                 continue
             if fname in ("config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"):
                 continue
@@ -488,9 +513,30 @@ class ModelArtifactDetector:
         candidates: List[RankedCandidate] = []
         cfg_kind = cls._classify_config_json(config_dict)
         lib_name = str((hf_info or {}).get("library_name") or "").lower()
+        hf_fw = str((hf_info or {}).get("framework") or "").lower()
+        lower_files = {f.lower() for f in files}
+        if cfg_kind == "unknown" and (
+            lib_name == "transformers"
+            or hf_fw == "huggingface"
+            or (
+                "config.json" in lower_files
+                and any(
+                    f in lower_files
+                    for f in ("pytorch_model.bin", "model.safetensors", "pytorch_model.bin.index.json", "model.safetensors.index.json")
+                )
+            )
+        ):
+            cfg_kind = "transformers"
 
+        has_safetensors = any(f.lower().endswith(".safetensors") for f in files)
         for fname in files:
             low = fname.lower()
+            if cls.is_non_weight_artifact(fname):
+                continue
+            if low.endswith(".msgpack") and cfg_kind == "transformers" and (
+                has_safetensors or any(f.lower().endswith(".bin") and not cls.is_non_weight_artifact(f) for f in files)
+            ):
+                continue
             magic = None
             pickle_mods: List[str] = []
             if local_dir is not None and (local_dir / fname).is_file():
@@ -509,9 +555,12 @@ class ModelArtifactDetector:
                 candidates.append(RankedCandidate("onnx", fname, 0.95, [f"ONNX artifact {fname}"], "onnx"))
             elif low.endswith((".safetensors", ".pt", ".pth", ".ckpt", ".bin")) or magic == "zip_torch":
                 if cfg_kind == "transformers":
-                    candidates.append(RankedCandidate("huggingface", fname, 0.95, [f"Transformers config + {fname}"], "huggingface"))
+                    # Prefer safetensors over pickle-based .bin when both exist
+                    conf = 0.97 if low.endswith(".safetensors") else (0.94 if not has_safetensors else 0.90)
+                    candidates.append(RankedCandidate("huggingface", fname, conf, [f"Transformers config + {fname}"], "huggingface"))
                 else:
-                    candidates.append(RankedCandidate("pytorch", fname, 0.85, [f"PyTorch weights {fname}"], "pytorch"))
+                    conf = 0.88 if low.endswith(".safetensors") else 0.85
+                    candidates.append(RankedCandidate("pytorch", fname, conf, [f"PyTorch weights {fname}"], "pytorch"))
             elif low.endswith((".keras", ".h5", ".hdf5")) or low == "saved_model.pb" or magic in ("zip_keras", "hdf5_h5"):
                 candidates.append(RankedCandidate("keras", fname, 0.93, [f"Keras/TF artifact {fname}"], "keras"))
             elif low.endswith((".joblib", ".pkl", ".pickle")):

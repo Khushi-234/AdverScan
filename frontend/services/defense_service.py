@@ -9,6 +9,7 @@ robustness telemetry, and prediction restoration comparisons.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -347,7 +348,7 @@ def execute_configured_defense(
     is_valid_adv = False
     if isinstance(adversarial_examples, torch.Tensor):
         is_valid_adv = True
-    elif isinstance(adversarial_examples, dict) and any(isinstance(v, torch.Tensor) for v in adversarial_examples.values()):
+    elif isinstance(adversarial_examples, Mapping) and any(isinstance(v, torch.Tensor) for v in adversarial_examples.values()):
         is_valid_adv = True
 
     if not is_valid_adv:
@@ -363,20 +364,20 @@ def execute_configured_defense(
     min_samples = min(adv_len, len(labels_tensor))
     if isinstance(test_inputs, torch.Tensor):
         min_samples = min(min_samples, test_inputs.size(0))
-    elif isinstance(test_inputs, dict):
+    elif isinstance(test_inputs, Mapping):
         first_in = next((v for v in test_inputs.values() if hasattr(v, "__len__")), None)
         if first_in is not None:
             min_samples = min(min_samples, len(first_in))
 
     if isinstance(adv_tensor, torch.Tensor):
         adv_tensor = adv_tensor[:min_samples]
-    elif isinstance(adv_tensor, dict):
+    elif isinstance(adv_tensor, Mapping):
         adv_tensor = {k: (v[:min_samples] if hasattr(v, "__getitem__") else v) for k, v in adv_tensor.items()}
 
     labels_tensor = labels_tensor[:min_samples]
     if isinstance(test_inputs, torch.Tensor):
         test_inputs = test_inputs[:min_samples]
-    elif isinstance(test_inputs, dict):
+    elif isinstance(test_inputs, Mapping):
         test_inputs = {k: (v[:min_samples] if hasattr(v, "__getitem__") else v) for k, v in test_inputs.items()}
     total_samples = min_samples
 
@@ -456,13 +457,16 @@ def execute_configured_defense(
     base_risk = "HIGH" if base_asr >= 0.6 else ("MEDIUM" if base_asr >= 0.3 else "LOW")
 
     # Build evaluation closure for candidate models
+    # Track per-candidate evaluation outputs so post-defense telemetry reuses them without redundant forwards
+    _eval_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
     def eval_fn(candidate_model: Any) -> Dict[str, Any]:
         if hasattr(candidate_model, "eval"):
             candidate_model.eval()
         t0 = time.time()
         with torch.no_grad():
             # 1. Clean accuracy
-            if isinstance(test_inputs, dict):
+            if isinstance(test_inputs, Mapping):
                 inp_clean = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in test_inputs.items()}
                 logits_clean = _extract_model_logits(candidate_model(**inp_clean))
             elif isinstance(test_inputs, torch.Tensor):
@@ -478,7 +482,7 @@ def execute_configured_defense(
             cand_clean_acc = float(c_correct / total_samples) if total_samples > 0 else 0.0
 
             # 2. Defended accuracy on adversarial examples
-            if isinstance(adv_tensor, dict):
+            if isinstance(adv_tensor, Mapping):
                 inp_adv = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in adv_tensor.items()}
                 logits_adv = _extract_model_logits(candidate_model(**inp_adv))
             elif isinstance(adv_tensor, torch.Tensor):
@@ -492,6 +496,12 @@ def execute_configured_defense(
             a_preds = logits_adv.argmax(dim=-1).cpu()
             a_correct = int((a_preds == labels_tensor.cpu()).sum().item())
             cand_adv_acc = float(a_correct / total_samples) if total_samples > 0 else 0.0
+            _eval_cache[id(candidate_model)] = (
+                c_preds,
+                F.softmax(logits_clean, dim=-1).max(dim=-1).values.cpu(),
+                a_preds,
+                F.softmax(logits_adv, dim=-1).max(dim=-1).values.cpu(),
+            )
 
         latency_ms = (time.time() - t0) * 1000.0
 
@@ -561,39 +571,52 @@ def execute_configured_defense(
     # Retrieve defended model (or original if hardening failed)
     defended_model = hard_res.hardened_model or raw_model
 
-    # Run complete post-defense telemetry with confidences
-    if hasattr(defended_model, "eval"):
-        defended_model.eval()
-    with torch.no_grad():
-        if isinstance(test_inputs, dict):
-            inp_c = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in test_inputs.items()}
-            logits_c = _extract_model_logits(defended_model(**inp_c))
-        elif isinstance(test_inputs, torch.Tensor):
-            inp_c = test_inputs.to(device)
-            logits_c = _extract_model_logits(defended_model(inp_c))
-        else:
-            logits_c = _extract_model_logits(defended_model(test_inputs))
+    # Run complete post-defense telemetry with confidences (reusing cached eval_fn / M3 clean predictions when available)
+    cached_eval = _eval_cache.get(id(defended_model))
+    if cached_eval is not None:
+        def_clean_preds, def_clean_confs, def_adv_preds, def_adv_confs = cached_eval
+    else:
+        if hasattr(defended_model, "eval"):
+            defended_model.eval()
+        with torch.inference_mode():
+            orig_preds_m3 = attack_result.get("original_predictions")
+            if defended_model is raw_model and orig_preds_m3 is not None and len(orig_preds_m3) >= total_samples:
+                def_clean_preds = torch.as_tensor(orig_preds_m3[:total_samples], dtype=torch.long).cpu()
+                clean_conf_avg_m3 = attack_result.get("clean_confidence")
+                if clean_conf_avg_m3 is not None:
+                    def_clean_confs = torch.full((total_samples,), float(clean_conf_avg_m3) / 100.0)
+                else:
+                    def_clean_confs = torch.ones((total_samples,), dtype=torch.float32)
+            else:
+                if isinstance(test_inputs, Mapping):
+                    inp_c = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in test_inputs.items()}
+                    logits_c = _extract_model_logits(defended_model(**inp_c))
+                elif isinstance(test_inputs, torch.Tensor):
+                    inp_c = test_inputs.to(device)
+                    logits_c = _extract_model_logits(defended_model(inp_c))
+                else:
+                    logits_c = _extract_model_logits(defended_model(test_inputs))
 
-        if not isinstance(logits_c, torch.Tensor):
-            logits_c = torch.as_tensor(logits_c)
-        probs_c = F.softmax(logits_c, dim=-1)
-        def_clean_preds = probs_c.argmax(dim=-1).cpu()
-        def_clean_confs = probs_c.max(dim=-1).values.cpu()
+                if not isinstance(logits_c, torch.Tensor):
+                    logits_c = torch.as_tensor(logits_c)
+                probs_c = F.softmax(logits_c, dim=-1)
+                def_clean_preds = probs_c.argmax(dim=-1).cpu()
+                def_clean_confs = probs_c.max(dim=-1).values.cpu()
 
-        if isinstance(adv_tensor, dict):
-            inp_a = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in adv_tensor.items()}
-            logits_a = _extract_model_logits(defended_model(**inp_a))
-        elif isinstance(adv_tensor, torch.Tensor):
-            inp_a = adv_tensor.to(device)
-            logits_a = _extract_model_logits(defended_model(inp_a))
-        else:
-            logits_a = _extract_model_logits(defended_model(adv_tensor))
+            if isinstance(adv_tensor, Mapping):
+                inp_a = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in adv_tensor.items()}
+                logits_a = _extract_model_logits(defended_model(**inp_a))
+            elif isinstance(adv_tensor, torch.Tensor):
+                inp_a = adv_tensor.to(device)
+                logits_a = _extract_model_logits(defended_model(inp_a))
+            else:
+                logits_a = _extract_model_logits(defended_model(adv_tensor))
 
-        if not isinstance(logits_a, torch.Tensor):
-            logits_a = torch.as_tensor(logits_a)
-        probs_a = F.softmax(logits_a, dim=-1)
-        def_adv_preds = probs_a.argmax(dim=-1).cpu()
-        def_adv_confs = probs_a.max(dim=-1).values.cpu()
+            if not isinstance(logits_a, torch.Tensor):
+                logits_a = torch.as_tensor(logits_a)
+            probs_a = F.softmax(logits_a, dim=-1)
+            def_adv_preds = probs_a.argmax(dim=-1).cpu()
+            def_adv_confs = probs_a.max(dim=-1).values.cpu()
 
     # Metrics computation
     def_clean_correct = int((def_clean_preds == labels_tensor.cpu()).sum().item())

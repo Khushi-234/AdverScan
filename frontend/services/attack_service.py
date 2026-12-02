@@ -691,6 +691,8 @@ def execute_configured_attack(
     params: Optional[Dict[str, Any]] = None,
     dataset_name: Optional[str] = None,
     class_names: Optional[Dict[int, str]] = None,
+    preset: str = "standard",
+    early_stop: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Execute selected attack on the model using the backend execution interface
@@ -710,6 +712,12 @@ def execute_configured_attack(
 
     # 2. Auto-equip lightweight tabular VAE if running VAEAttack without model.vae
     clean_params = dict(params or {})
+    resolved_preset = str(clean_params.get("attack_preset") or preset or "standard").strip().lower()
+    if early_stop is not None:
+        clean_params["early_stop"] = bool(early_stop)
+    elif "early_stop" not in clean_params:
+        clean_params["early_stop"] = False
+    clean_params["attack_preset"] = resolved_preset
     canon_atk = str(attack_name).lower().strip()
     if canon_atk in ("vae_attack", "tabular_vae", "vae") and "vae" not in clean_params:
         raw_m = getattr(model, "get_model", lambda: model)()
@@ -783,6 +791,17 @@ def execute_configured_attack(
         raise AttackExecutionError(
             f"Backend execution failure during '{attack_name}': {str(exc)}"
         ) from exc
+
+    # Record preset & actual parameters in AttackResult.metadata
+    if not hasattr(attack_res, "metadata") or not isinstance(attack_res.metadata, dict):
+        attack_res.metadata = {}
+    serializable_params = {
+        k: v for k, v in (clean_params or {}).items()
+        if isinstance(v, (int, float, str, bool, list, tuple)) or v is None
+    }
+    attack_res.metadata["attack_preset"] = resolved_preset
+    attack_res.metadata["early_stop"] = bool(clean_params.get("early_stop", False))
+    attack_res.metadata["actual_parameters"] = serializable_params
 
     # 4. Extract real predictions and confidences
     raw_model = getattr(model, "get_model", lambda: model)()
@@ -1061,6 +1080,9 @@ def execute_configured_attack(
     return {
         "attack_name": attack_res.attack_name.upper(),
         "attack_class": attack_cls.__name__,
+        "attack_preset": resolved_preset,
+        "early_stop": bool(clean_params.get("early_stop", False)),
+        "parameters": serializable_params,
         "attack_meta": meta_info,
         "execution_time": exec_time,
         "total_samples": total_samples,

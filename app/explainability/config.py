@@ -5,7 +5,46 @@ and batching configurations.
 """
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+
+AUTO_FAST_PARAM_THRESHOLD_MILLIONS: float = 20.0
+
+
+def count_model_parameters_millions(model: Any) -> Optional[float]:
+    """Return total parameter count in millions if discoverable, else None."""
+    if model is None:
+        return None
+    raw = getattr(model, "get_model", lambda: model)()
+    target = raw if hasattr(raw, "parameters") else model
+    if hasattr(target, "parameters") and callable(getattr(target, "parameters")):
+        try:
+            total = sum(p.numel() for p in target.parameters())
+            if total > 0:
+                return total / 1_000_000.0
+        except Exception:
+            pass
+    return None
+
+
+def resolve_xai_mode_for_model(
+    model: Any,
+    requested_mode: Optional[str] = "auto",
+    threshold_millions: float = AUTO_FAST_PARAM_THRESHOLD_MILLIONS,
+) -> Tuple[str, Optional[float], bool]:
+    """
+    Resolve effective XAI mode ('fast' | 'standard' | 'thorough').
+    When requested_mode is 'auto' (or None), automatically selects 'fast' for models
+    above `threshold_millions` million parameters, and 'standard' otherwise.
+    Returns (effective_mode, param_count_millions, auto_fast_applied).
+    """
+    norm = str(requested_mode or "auto").strip().lower()
+    params_m = count_model_parameters_millions(model)
+    if norm in ("fast", "standard", "thorough"):
+        return norm, params_m, False
+    if params_m is not None and params_m > float(threshold_millions):
+        return "fast", params_m, True
+    return "standard", params_m, False
 
 
 @dataclass

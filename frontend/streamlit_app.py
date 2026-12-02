@@ -1343,8 +1343,47 @@ elif stage == "attack_config":
     is_text_tokens = atk_id in ("hotflip", "textbugger_wb", "gradient_substitution")
     is_universal_trigger = atk_id == "universal_trigger"
 
+    from app.attack_engine.parameter_registry import get_attack_preset_params
+
+    col_preset, col_est = st.columns([1.2, 1.8])
+    with col_preset:
+        preset_label = st.selectbox(
+            "Execution Preset",
+            ["Standard", "Fast", "Thorough"],
+            index=0,
+            key="atk_preset_select",
+            help="Standard preserves exact default hyperparameters; Fast uses ~1/4 steps + early stop; Thorough uses larger step counts.",
+        )
+    selected_atk_preset = preset_label.lower()
+    preset_defaults = get_attack_preset_params(domain, atk_id, preset=selected_atk_preset)
+    early_stop_flag = st.checkbox(
+        "Early stop when all samples are already misclassified",
+        value=bool(preset_defaults.get("early_stop", False)),
+        key="atk_early_stop_chk",
+        help="Optional optimization: stops iterative steps early once all samples are misclassified. Note: changes the resulting adversarial perturbation.",
+    )
+    with col_est:
+        single_pass_s = (active_data.get("telemetry") or {}).get("single_pass_time_s")
+        est_steps = int(
+            preset_defaults.get("num_steps")
+            or preset_defaults.get("max_iter")
+            or preset_defaults.get("max_iterations")
+            or preset_defaults.get("n_iter")
+            or preset_defaults.get("num_iterations")
+            or 1
+        )
+        n_eval_est = int(active_data.get("telemetry", {}).get("sample_count") or 5)
+        if single_pass_s is not None:
+            est_sec = float(single_pass_s) * max(1, n_eval_est) * max(1, est_steps) * (2.0 if est_steps > 1 else 1.0)
+            st.caption(f"⏱️ Estimated execution time (estimate): ~{est_sec:.2f}s (1 measured pass × {est_steps} steps × {n_eval_est} samples)")
+        else:
+            st.caption("⏱️ Estimated execution time (estimate): N/A (single pass not timed)")
+
     col_p1, col_p2 = st.columns(2)
-    params_dict: Dict[str, Any] = {}
+    params_dict: Dict[str, Any] = {
+        "attack_preset": selected_atk_preset,
+        "early_stop": bool(early_stop_flag),
+    }
 
     if is_cw:
         # --- CARLINI & WAGNER (C&W L2 Optimization) ---
@@ -1994,6 +2033,8 @@ elif stage == "attack_config":
                 clip_max=clip_max,
                 params=params_dict,
                 dataset_name=active_data.get("dataset_name"),
+                preset=selected_atk_preset,
+                early_stop=early_stop_flag,
             )
 
             atk_prog.progress(
@@ -2680,6 +2721,14 @@ elif stage == "attack_results":
             "Value": str(result.get("attack_name", "N/A")),
         },
         {
+            "Parameter": "Attack Preset",
+            "Value": str(result.get("attack_preset", "standard")).capitalize(),
+        },
+        {
+            "Parameter": "Early Stop",
+            "Value": "Enabled" if result.get("early_stop", False) else "Disabled",
+        },
+        {
             "Parameter": "Vulnerability Score (M5)",
             "Value": f"{vuln_score:.2f} / 100 ({risk_level})",
         },
@@ -3105,10 +3154,19 @@ elif stage == "xai_analysis":
     with st.expander("⚙️ Advanced Parameters (Optional)", expanded=False):
         selected_mode = st.selectbox(
             "Evaluation Mode",
-            ["standard", "fast", "thorough"],
+            ["auto", "standard", "fast", "thorough"],
             index=0,
-            help="Fast uses fewer evaluation steps; thorough maximizes sampling / IG integration steps.",
+            help="Auto uses 'fast' for large models (> threshold M params) and 'standard' otherwise.",
             key="xai_mode_select",
+        )
+        auto_fast_thresh_m = st.number_input(
+            "Auto-Fast Parameter Threshold (M params)",
+            min_value=1.0,
+            max_value=1000.0,
+            value=20.0,
+            step=5.0,
+            key="xai_auto_fast_threshold_m",
+            help="Models exceeding this parameter count automatically use 'fast' XAI mode when Evaluation Mode is 'auto'.",
         )
 
     st.markdown("</div>", unsafe_allow_html=True)
@@ -3123,6 +3181,7 @@ elif stage == "xai_analysis":
                     domain=domain,
                     technique=selected_tech,
                     mode=selected_mode,
+                    auto_fast_threshold_millions=float(auto_fast_thresh_m),
                 )
                 set_xai_result(xai_res)
                 set_report_result(None)
@@ -3146,6 +3205,14 @@ elif stage == "xai_analysis":
 
     # Render Active XAI Results
     if cached_xai and cached_xai.get("executed", False):
+        x_mode = cached_xai.get("xai_mode", "standard")
+        if cached_xai.get("auto_fast_applied"):
+            st.info(
+                f"⚡ **Auto-Fast XAI Profile Applied** (`{x_mode}`): Model has "
+                f"{cached_xai.get('model_parameters_millions')}M params (> {cached_xai.get('auto_fast_threshold_millions', 20.0)}M threshold)."
+            )
+        else:
+            st.caption(f"XAI Evaluation Mode: `{x_mode}`")
         render_dynamic_xai_dashboard(cached_xai)
     elif cached_xai and not cached_xai.get("executed", False):
         st.warning(f"XAI Explainer Status: {cached_xai.get('status', 'unknown')}. Message: {cached_xai.get('message', 'No details available.')}")

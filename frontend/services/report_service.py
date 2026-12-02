@@ -161,6 +161,8 @@ def generate_security_report(
             "linf": float(linf_val),
             "l2": float(l2_val),
             "parameters": attack_result.get("parameters", {}),
+            "attack_preset": attack_result.get("attack_preset", (getattr(attack_result.get("_attack_result_obj"), "metadata", {}) or {}).get("attack_preset", "standard")),
+            "early_stop": attack_result.get("early_stop", False),
             "epsilon": attack_result.get("epsilon_used", 0.05),
         }
     }
